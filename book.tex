@@ -1,0 +1,116 @@
+% This is for an aggregated report. DO NOT TOUCH
+% No touchy oka?
+% Will consolidate all the reports here so that I can 
+% get a print out. 
+% why? SELF HAPPINESS....hmph
+
+\documentclass[12pt]{book}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{url}
+% \usepackage{showidx}
+\usepackage{imakeidx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{etoolbox}  % for showidx
+\usepackage{fullpage}
+\usepackage{soul}
+\usepackage[utf8]{inputenc}
+% \usepackage{gnuplot-lua-tikz}
+
+\usepackage{hyperref}  % should be last
+
+% One space after periods
+\frenchspacing
+
+\hypersetup{pdfauthor={Russ Cox, Frans Kaashoek, Robert Morris},
+            pdftitle={xv6: a simple, Unix-like teaching operating system},}
+  
+\lstset{basicstyle=\small\ttfamily}
+\lstset{morecomment=[is]{[[[}{]]]}}
+\lstset{escapeinside={(*@}{@*)}}
+\lstset{xleftmargin=5.0ex}
+
+\newcommand{\github}{https://github.com/mit-pdos/xv6-riscv/blob/riscv/}
+
+\newcommand{\fileref}[1]{\small{\textcolor{red}{(#1)}}}
+\newcommand{\lineref}[2]{\small{\textcolor{red}{(#1:#2)}}}
+\newcommand{\linerefs}[3]{\small{\textcolor{red}{(#1:#2-#3)}}}
+
+% MFK: this (or file:) gives a security alert
+% \newcommand{\showlineref}[3]{\href{run:./xv6-riscv-src/#1:#2}{\small{(\textcolor{blue}{#3})}}}
+
+\newcommand{\showfileref}[2]{\href{\github/#1}{\small{(\textcolor{blue}{#2})}}}
+\newcommand{\showlineref}[3]{\href{\github/#1\#L#2}{\small{(\textcolor{blue}{#3})}}}
+\newcommand{\showlinerefs}[5]{\href{\github/#1\#L#2-L#3}{\small\textcolor{blue}{(#4-#5)}}}
+
+\newcommand{\indextext}[1]{\textit{#1}\index{#1}}
+\newcommand{\indextextx}[1]{{#1}\index{#1}}
+\newcommand{\indexcode}[1]{\lstinline{#1}\index{#1@\lstinline{#1}}}
+
+%% editing markup
+\newcommand{\insertnote}[3]{\noindent\textcolor{#1}{\textbf{#2:} #3}}
+\newcommand{\note}[1]{\insertnote{blue}{NOTE}{#1}}
+\newcommand{\rtm}[1]{\insertnote{red}{RTM}{#1}}
+\newcommand{\mfk}[1]{\insertnote{red}{MFK}{#1}}
+%% for publishing book without notes
+%\renewcommand{\insertnote}[3]{}
+
+\title{\textbf{From Boot to Inference: Building an LLM Runtime in xv6}}
+\author{Syed Taha \and Hamna Sajid \and Hadiya Muneeb \and Zarmeen Rahman}
+
+\makeindex
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+
+\input{acks}
+\input{preface}
+
+% Part 1: Environment
+\part{Environment}
+\input{p1-chp01-xv6}
+\input{p1-chp02-fpu}
+\input{p1-chp03-stdlib}
+\input{p1-chp04-string}
+\input{p1-chp05-math}
+
+% Part 2: Large Language Models (Llama2)
+\part{Large Language Models (Llama2)}
+\input{p2-chp06-architecture}
+\input{p2-chp07-llama2-code}
+\input{p2-chp08-weights-network}
+\input{p2-chp09-client-server}
+\input{p2-chp10-persistence}
+\input{p2-chp11-integration}
+
+% Part 3: Performance
+\part{Performance}
+\input{p3-chp12-threads}
+\input{p3-chp13-parallel}
+\input{p3-chp14-scheduling}
+
+\input{conclusion}
+
+{
+% The following prevents latex from splitting a bibliography entry with a page
+% break
+\interlinepenalty=10000
+% Since we're using natbib in numbers mode, we don't need plainnat,
+% which exists to feed authors and years back in to natbib.  As a
+% result, it complains about entries without years, which we don't
+% care about.
+%\bibliographystyle{plainnat}
+\bibliographystyle{plain}
+\bibliography{book}
+}
+
+\printindex
+
+\end{document}
