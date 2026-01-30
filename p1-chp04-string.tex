@@ -1,1 +1,285 @@
+% p1-chp04-string.tex
 \chapter{String Library}
+\label{chp:xstrlib}
+
+When porting \texttt{llama2.c} to xv6, we quickly discovered that the operating 
+system's user-space environment lacked essential string manipulation 
+capabilities that modern C programs take for granted. While xv6 provided basic 
+functions like \texttt{memcpy}, \texttt{memset}, \texttt{strcmp}, 
+\texttt{strlen}, and \texttt{strcpy} in \texttt{user/ulib.c}, it completely 
+omitted formatted output (\texttt{sprintf}), formatted input (\texttt{sscanf}), 
+and character classification functions (\texttt{isprint}, \texttt{isspace}). 
+These omissions presented a significant barrier, as \texttt{llama2.c} heavily 
+relies on formatted I/O for debugging, tokenization, and runtime reporting. 
+This chapter documents the design and implementation of \textbf{xstrlib}, a 
+minimal yet comprehensive string utility library that bridges this gap while 
+respecting xv6's constraints.
+
+The challenge was not merely implementing these functions, but doing so within 
+xv6's unique environment. The kernel and user-space are compiled separately, 
+meaning we could not reuse the kernel's \texttt{sprintf} implementation. 
+Additionally, xv6's standard library lacks features we often take for granted: 
+no floating-point formatting support, no variable-width field specifiers, and 
+no proper locale handling. Our approach was to implement precisely what 
+\texttt{llama2.c} needed---no more, no less---while ensuring safety through 
+explicit bounds checking and maintaining the minimalist philosophy.
+
+Before implementation, we audited xv6's existing string functions. We found 
+that \texttt{memcpy}, \texttt{memset}, \texttt{strcmp}, \texttt{strlen}, and 
+\texttt{strcpy} were already implemented in \texttt{user/ulib.c} and could be 
+reused. These implementations matched standard C semantics and could be used 
+directly. However, we discovered that \texttt{memcpy} was actually implemented 
+as an alias to \texttt{memmove}, which safely handles overlapping memory 
+regions---a subtle but important correctness feature often overlooked in 
+minimal implementations.
+
+The missing functions fell into three categories: formatted output 
+(\texttt{sprintf}), formatted input (\texttt{sscanf}), and character 
+classification (\texttt{isprint}, \texttt{isspace}). While the kernel contained 
+its own \texttt{sprintf} in \texttt{kernel/sprintf.c}, it was inaccessible to 
+user programs due to separate compilation boundaries. This architectural 
+separation between kernel and user-space is fundamental to xv6's design, 
+forcing us to reimplement these functions specifically for the user 
+environment. We named our library \textbf{xstrlib} to distinguish it from 
+standard libc functions, with all functions prefixed with 'x' (e.g., 
+\texttt{xsprintf}, \texttt{xsscanf}) to avoid naming conflicts and clarify 
+their origin.
+
+\section{Character Classification Functions}
+Character classification functions might seem trivial, but they play a crucial 
+role in text processing. In \texttt{llama2.c}, tokenizers need to identify 
+whitespace boundaries and validate printable characters. Our implementation of 
+\texttt{xisprint} and \texttt{xisspace} in \texttt{user/xstrlib.c} follows the 
+ASCII standard directly, avoiding locale complexities that would be 
+inappropriate for xv6's environment.
+
+The \texttt{xisprint} function returns true for characters in the range 32-126 
+(space through tilde), plus the space character itself. This matches the 
+traditional C \texttt{isprint} behavior while being completely 
+self-contained---no lookup tables, no locale dependencies. Similarly, 
+\texttt{xisspace} checks for the six standard whitespace characters: space, 
+form feed (\textbackslash f), newline (\textbackslash n), carriage return 
+(\textbackslash r), horizontal tab (\textbackslash t), and vertical tab 
+(\textbackslash v). The implementation is a straightforward series of 
+comparisons that compiles to efficient machine code.
+
+\begin{lstlisting}[language=C]
+// Example Implementation
+int xisprint(int c) {
+    return (c >= 32 && c <= 126) || c == ' ';
+}
+
+int xisspace(int c) {
+    return c == ' '  || c == '\f' || c == '\n' || 
+           c == '\r' || c == '\t' || c == '\v';
+}
+\end{lstlisting}
+
+What makes these implementations notable in the xv6 context is their complete 
+independence from any external dependencies. They don't call other library 
+functions, don't reference global tables, and don't perform dynamic memory 
+allocation. This makes them suitable for use in xv6's constrained environment, 
+where even simple functions must be carefully crafted to avoid hidden 
+dependencies or excessive code size.
+
+\section{Formatted Output: The Architecture of xsprintf}
+Implementing \texttt{xsprintf} presented the most complex challenge in xstrlib. 
+A full \texttt{printf} implementation can be thousands of lines of code, 
+supporting numerous format specifiers, width and precision modifiers, alignment 
+flags, and special cases. For xv6, we needed a drastically simplified approach 
+that still met \texttt{llama2.c}'s requirements. Our design centers around a 
+layered architecture with three main components: the user-facing 
+\texttt{xsprintf} function, a safer bounded variant \texttt{xsnprintf}, and the 
+core implementation \texttt{xvsprintf} that handles variable arguments.
+
+The entry point \texttt{xsprintf} in \texttt{user/xstrlib.c} provides the 
+standard interface: it takes a destination buffer, format string, and variable 
+arguments, then delegates to \texttt{xvsprintf} for the actual work. For 
+safety, we also implemented \texttt{xsnprintf}, which accepts an explicit 
+buffer size limit---a critical feature in memory-constrained systems to prevent 
+buffer overflows. This follows the modern practice of preferring bounded string 
+functions over their unbounded counterparts.
+
+The heart of the implementation is \texttt{xvsprintf}, which parses the format 
+string character by character. When it encounters a '\texttt{\%}' character, it 
+enters format specifier processing. The parser handles optional precision 
+specifiers (like \texttt{.2} in \texttt{\%.2f}) by reading digits directly from 
+the format string and converting them to integers. This precision value is then 
+passed to the appropriate formatting function. For regular characters 
+(non-'\texttt{\%}'), they're copied directly to the output buffer. The function 
+supports the following format specifiers essential for \texttt{llama2.c}:
+\begin{itemize}
+    \item \texttt{\%d} for signed integers
+    \item \texttt{\%s} for strings
+    \item \texttt{\%c} for characters
+    \item \texttt{\%f} for floating-point numbers
+    \item \texttt{\%x} and \texttt{\%X} for hexadecimal integers
+    \item \texttt{\%\%} for a literal percent sign
+\end{itemize}
+
+What makes this implementation particularly interesting is how it handles 
+variable arguments. Using the standard \texttt{<stdarg.h>} macros 
+(\texttt{va\_start}, \texttt{va\_arg}, \texttt{va\_end}), \texttt{xvsprintf} 
+can process an arbitrary number of arguments of different types. This variable 
+argument support is crucial for \texttt{printf}-style functions but requires 
+careful attention to type sizes and alignment, especially in RISC-V's LP64 
+environment where \texttt{int} is 32-bit but pointers are 64-bit.
+
+% \subsection{Floating-Point Formatting: The ftos Function}
+% The most complex part of \texttt{xsprintf} is floating-point formatting via 
+the \texttt{\%f} specifier. Unlike integers which can be formatted using 
+division and modulus operations, floating-point numbers require special 
+handling for decimal conversion, rounding, and special values (NaN, infinity). 
+Our implementation in \texttt{ftos} (float to string) takes a pragmatic 
+approach focused on correctness for the common cases \texttt{llama2.c} 
+encounters.
+
+% The function begins by handling special cases: NaN (Not a Number) and 
+positive/negative infinity. For NaN, it simply writes \texttt{"nan"} to the 
+output. For infinity, it writes \texttt{"inf"} or \texttt{"-inf"} based on the 
+sign. These special values can arise from mathematical operations in 
+\texttt{llama2.c}, so proper handling is necessary for debugging output.
+
+% For normal floating-point values, \texttt{ftos} implements a multi-step 
+conversion process. First, it applies rounding to the specified precision using 
+a helper function \texttt{round\_to\_precision}. This function multiplies the 
+value by $10^{\text{precision}}$, applies half-up rounding, then divides back 
+down. This ensures that values like 12.3456 with precision 2 become 12.35 
+(rounded up) rather than 12.34 (truncated).
+
+% After rounding, the value is separated into integer and fractional parts. The 
+integer part is obtained by casting to \texttt{long long}, while the fractional 
+part is computed as the difference between the original value and the integer 
+part. This separation is mathematically straightforward but requires careful 
+handling of floating-point precision issues---small rounding errors in the 
+subtraction can lead to incorrect fractional digits.
+
+% The integer part is converted to decimal using \texttt{utoa\_dec}, a utility 
+function that performs the standard algorithm of repeated division by 10. The 
+fractional part conversion is more interesting: starting with the fractional 
+value, we repeatedly multiply by 10, extract the integer digit, and subtract 
+it. For example, with fraction 0.35 and precision 2: multiply by 10 
+$\rightarrow$ 3.5, digit 3 $\rightarrow$ output '3', remainder 0.5; multiply by 
+10 $\rightarrow$ 5.0, digit 5 $\rightarrow$ output '5', remainder 0.0. This 
+yields \texttt{".35"} as expected.
+
+% Throughout this process, buffer bounds are constantly checked. Before writing 
+each character, the code verifies that there's space remaining in the output 
+buffer. This prevents buffer overflows even if called with insufficient buffer 
+size---a critical safety feature in an environment like xv6 where memory 
+corruption can crash the entire system.
+
+\section{Formatted Input: xsscanf}
+While \texttt{xsprintf} handles output formatting, \texttt{llama2.c} also needs 
+input parsing capabilities, particularly for reading configuration data and 
+binary files encoded as hexadecimal strings. The \texttt{xsscanf} function 
+provides basic formatted input scanning with support for decimal integers 
+(\texttt{\%d}), hexadecimal values (\texttt{\%x}), strings (\texttt{\%s}), 
+characters (\texttt{\%c}), and floating-point numbers (\texttt{\%f}).
+
+The implementation in \texttt{user/xstrlib.c} follows a straightforward parsing 
+model. It iterates through both the format string and the input string 
+simultaneously, matching literal characters and extracting values when format 
+specifiers are encountered. For hexadecimal parsing (crucial for 
+\texttt{llama2.c}'s weight loading), the function reads characters and converts 
+them to numeric values using digit classification: '0'-'9' become 0-9, 'a'-'f' 
+(or 'A'-'F') become 10-15. Each digit shifts the accumulated value left by 4 
+bits (one hex digit) and ORs in the new digit.
+
+% \begin{lstlisting}[language=C]
+% // FCore Parsing Loop
+% int parse_hex(const char *str) {
+%     int value = 0;
+    
+%     // Skip "0x" prefix if present
+%     if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X'))
+%         str += 2;
+    
+%     while (*str) {
+%         int digit;
+%         if (*str >= '0' && *str <= '9')
+%             digit = *str - '0';
+%         else if (*str >= 'a' && *str <= 'f')
+%             digit = *str - 'a' + 10;
+%         else if (*str >= 'A' && *str <= 'F')
+%             digit = *str - 'A' + 10;
+%         else
+%             break;  // Stop at first non-hex character
+            
+%         value = (value << 4) | digit;
+%         str++;
+%     }
+    
+%     return value;
+% }
+% \end{lstlisting}
+
+This hexadecimal parsing logic is specifically designed to handle the patterns 
+found in \texttt{llama2.c}, such as \texttt{"0x1F"} or \texttt{"0x3a"}. The 
+loop continues as long as valid hex digits are found, stopping at the first 
+non-hex character. This allows flexible input formats where hex values might be 
+embedded in larger strings or followed by delimiters.
+
+For floating-point parsing (\texttt{\%f}), the implementation is more complex. 
+It needs to handle optional signs, decimal points, and scientific notation. Our 
+approach reads characters to build the integer and fractional parts separately, 
+then combines them into a floating-point value. While not implementing the full 
+complexity of \texttt{strtod}, it correctly handles common cases like 
+\texttt{"3.14"}, \texttt{"-0.5"}, and \texttt{"2.718e0"}.
+
+\section{Integration and Testing}
+Integrating xstrlib into xv6 required careful modifications to the build 
+system. We added \texttt{user/ xstrlib.o} to the \texttt{ULIB} variable in the 
+Makefile, making the library available to all user programs. However, we 
+learned through experience that adding large libraries to \texttt{ULIB} can 
+bloat the filesystem image beyond its 4000-block limit. Initially, including 
+both xstrlib and other libraries caused \texttt{mkfs} to fail with 
+\texttt{"Assertion 'fbn < MAXFILE' failed."} We resolved this by creating 
+special build rules for programs that need xstrlib rather than including it in 
+the universal library list.
+
+Testing was comprehensive. We created \texttt{teststrlib.c} that validates 
+every function with edge cases: empty strings, maximum precision floats, 
+boundary whitespace characters, and malformed input for \texttt{xsscanf}. 
+%The test program uses color-coded output (green for pass, red for fail) for 
+clear visual feedback. 
+Each test function returns a success count, and the main function aggregates 
+results to provide a final pass/fail summary.
+
+% One particularly insightful test verifies that \texttt{xsprintf} correctly 
+handles the combination of formatting \texttt{llama2.c} actually uses. For 
+example, \texttt{llama2.c} might format a debug message like \texttt{"Layer 
+\%d: norm=\%.4f"} with an integer layer number and a floating-point 
+normalization value. Our tests ensure that such real-world patterns work 
+correctly, including proper alignment of arguments in the variable argument 
+list.
+
+\section{Real World}
+The implementation of xstrlib demonstrates several important principles for 
+systems programming in constrained environments. First, it shows how to 
+implement essential functionality without relying on a full standard library. 
+Each function is self-contained, with no hidden dependencies on other parts of 
+the system (beyond the basic xv6 user library). This independence is crucial 
+for educational clarity---students can examine xstrlib and understand exactly 
+how formatted I/O works without tracing through layers of abstraction.
+
+Second, xstrlib exemplifies the \textbf{"minimal but complete"} design 
+philosophy. Rather than implementing every possible \texttt{printf} feature 
+(like field width, left/right justification, zero-padding, or the myriad of 
+format specifiers in standard C), we implemented only what \texttt{llama2.c} 
+actually uses. This keeps the code small, understandable, and maintainable. 
+When porting other programs to xv6, additional format specifiers could be added 
+incrementally as needed.
+
+Finally, the library highlights the importance of safety in systems 
+programming. The bounded \texttt{xsnprintf} variant, explicit buffer size 
+checks in \texttt{ftos}, and careful handling of edge cases in \texttt{xsscanf} 
+all contribute to a more robust system. In an operating system like xv6 where a 
+buffer overflow can crash the entire system or create security vulnerabilities, 
+these safety considerations are not optional---they're essential.
+
+In the broader context of operating systems education, xstrlib offers a 
+concrete example of how user-space libraries are built. Unlike kernel code 
+which interacts directly with hardware, library code focuses on algorithms, 
+data manipulation, and API design. Understanding both types of code---kernel 
+and user-space libraries---is essential.

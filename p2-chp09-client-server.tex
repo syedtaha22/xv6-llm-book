@@ -1,1 +1,479 @@
+% p2-chp09-client-server.tex
 \chapter{Client-Server Model, LLM-RFTP \& SHA-256}
+\label{chp:client-server}
+
+The client-server architecture represents a fundamental pattern in distributed 
+computing, enabling resource sharing, central management, and scalable service 
+delivery. In our xv6 LLM runtime, this model provides the mechanism for weight 
+distribution---allowing the resource-constrained xv6 client to access 
+multi-megabyte model weights stored on a more capable server. This chapter 
+examines the complete client-server system we implemented, focusing on protocol 
+design, message handling, concurrency considerations, and fault tolerance 
+mechanisms. A critical component is the SHA-256 cryptographic hash 
+implementation in xv6, which provides end-to-end integrity verification for 
+transferred files, ensuring that weights arrive uncorrupted despite network 
+transmission over unreliable UDP.
+
+The traditional client-server model assumes asymmetric capabilities: servers 
+with abundant resources (storage, compute, bandwidth) serve many clients with 
+limited resources. Our implementation adapts this model to the unique 
+constraints of xv6. The server runs on the host system (outside QEMU), 
+leveraging Python's rich ecosystem and the host's file system to store and 
+serve model weights. The client runs inside xv6, with minimal memory and no 
+persistent storage for large files. The communication channel is QEMU's virtual 
+network interface, which provides Ethernet emulation between the guest (xv6) 
+and host.
+
+This architecture solves several practical problems. First, it circumvents 
+xv6's filesystem size limitations---model weights never need to reside entirely 
+within xv6's storage. Second, it enables weight sharing---multiple xv6 
+instances can fetch from the same server. Third, it supports updates---new 
+model versions can be deployed by updating the server without modifying xv6. 
+Fourth, it facilitates debugging---the server can log requests, monitor usage, 
+and simulate network conditions for testing.
+
+\section{Protocol Design: LLM-RFTP}
+The LLM-RFTP (LLM Reliable File Transfer Protocol) is a custom 
+application-layer protocol designed specifically for transferring model files 
+to xv6 over unreliable UDP. The design balances simplicity (for implementation 
+in xv6's constrained environment) with reliability (for correct file transfer 
+despite packet loss). The protocol operates as a series of request-response 
+exchanges, with the client always initiating requests.
+
+\textbf{Message Types and Formats:}
+The protocol defines six message types, each with a specific binary format:
+\begin{enumerate}
+    \item \texttt{META\_REQ} (0x01): Client requests file metadata. Contains 
+file ID (1 byte).
+    \item \texttt{META\_RESP} (0x02): Server responds with file metadata. 
+Contains file ID, file size, chunk count, and SHA-256 hash (48 bytes total).
+    \item \texttt{DATA\_RANGE\_REQ} (0x03): Client requests a range of chunks. 
+Contains file ID, start index, and count (12 bytes).
+    \item \texttt{RETRANS\_REQ} (0x04): Client requests retransmission of 
+specific missing chunks. Contains file ID, count, and list of chunk indices 
+(variable size).
+    \item \texttt{DATA\_PACKET} (0x05): Server sends a chunk of file data. 
+Contains file ID, chunk index, payload length, and actual data (12+ bytes).
+    \item \texttt{ERROR} (0x06): Server reports an error. Contains file ID and 
+error code (4 bytes).
+\end{enumerate}
+
+All multi-byte integers use network byte order (big-endian) for 
+interoperability. Messages are designed to be self-contained---each contains 
+all information needed for processing, supporting the server's stateless design.
+
+A complete file transfer follows a three-phase pattern:
+\begin{enumerate}
+    \item \textbf{Metadata Phase:} Client sends \texttt{META\_REQ} for a file 
+ID. Server responds with \texttt{META\_RESP} containing file size, chunk count, 
+and SHA-256 hash. Client allocates memory based on file size and initializes a 
+received bitmap.
+    
+    \item \textbf{Data Transfer Phase:} Client requests chunks in batches using 
+\texttt{DATA\_RANGE\_REQ} messages. Each request asks for up to 16 consecutive 
+chunks (8KB). Server responds with individual \texttt{DATA\_PACKET} messages 
+for each requested chunk. Client places chunks in their correct positions using 
+the chunk index and marks them received in the bitmap.
+    
+    \item \textbf{Retransmission Phase:} After each batch, client checks which 
+chunks in the requested range are missing (bitmap value 0). If missing chunks 
+exist, client sends \texttt{RETRANS\_REQ} with specific indices. Server 
+responds with \texttt{DATA\_PACKET} for each missing chunk. This repeats until 
+all chunks in the batch are received or retry limit exceeded.
+\end{enumerate}
+
+After all chunks received, the client computes the SHA-256 hash of the 
+assembled file using the cryptographic hash implementation added to xv6 
+(following the FIPS 180-4 standard) and compares it with the server's hash from 
+the metadata phase. If the hashes match, the transfer succeeded and the file is 
+bit-for-bit identical to the server's version; otherwise, the client may retry 
+the entire transfer. This end-to-end integrity check catches any corruption 
+that bypassed UDP's 16-bit checksum.
+
+Several design choices warrant explanation. The use of UDP rather than TCP 
+simplifies xv6 implementation (no connection state, congestion control, or flow 
+control) at the cost of implementing reliability at application level. The 
+512-byte chunk size balances overhead (headers) against retransmission cost 
+(lost packet means resending at most 512 bytes). Batch requests (windows) hide 
+round-trip latency---requesting multiple chunks at once allows server to send 
+them back-to-back. Explicit negative acknowledgment (\texttt{RETRANS\_REQ} 
+listing missing chunks) is more efficient than positive acknowledgment when 
+loss rates are low (common in local networks).
+
+The protocol includes no explicit congestion control---it assumes a controlled 
+environment (QEMU virtual network) with minimal competing traffic. For wider 
+deployment, adding rate limiting or additive-increase/multiplicative-decrease 
+(AIMD) would be necessary.
+
+\section{Server Architecture and Implementation}
+The server implementation (\texttt{server.py}) follows a classic concurrent UDP 
+server pattern, optimized for simplicity and reliability. Written in Python for 
+rapid development and rich debugging capabilities, it provides the LLM-RFTP 
+protocol service on UDP port 9999 (configurable). The architecture centers on 
+two main classes: \texttt{FileStore}, which manages model files in memory, and 
+\texttt{LLMRFTPServer}, which handles network communication.
+
+The \texttt{FileStore} class encapsulates file management. During server 
+initialization, it reads specified model files (typically 
+\texttt{stories15M.bin} for weights and \texttt{tokenizer.bin} for 
+tokenization) fully into memory, computes their SHA-256 hashes for integrity 
+verification, and divides them into 512-byte chunks for efficient serving. The 
+class provides three key operations: file initialization (loading and 
+chunking), metadata retrieval (returning file size, chunk count, and hash), and 
+chunk retrieval (returning specific 512-byte segments by index).
+
+This preloading approach has several advantages: it eliminates disk I/O during 
+serving (improving performance), ensures files are available even if the 
+original disk file changes, and allows efficient random access to any chunk. 
+The SHA-256 hash computed during initialization becomes crucial for end-to-end 
+integrity checking---the server includes this hash in metadata responses, 
+allowing clients to verify the reassembled file matches the original.
+
+The \texttt{LLMRFTPServer} class manages the network interface. It creates a 
+UDP socket, binds to the specified port, and enters the main server loop: 
+receive request, process, send response. The server is stateless---each request 
+contains all information needed to generate a response. This simplifies 
+concurrency (no shared state to protect) and robustness (server restart doesn't 
+lose session state). The main loop uses Python's \texttt{socket.recvfrom()} 
+which blocks until a datagram arrives, then dispatches to appropriate handlers 
+based on message type.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node distance=1.2cm,
+    startstop/.style={rectangle, rounded corners, minimum width=3.5cm, minimum 
+height=0.8cm, text centered, draw=black, fill=blue!20},
+    process/.style={rectangle, minimum width=3.5cm, minimum height=0.8cm, text 
+centered, draw=black, fill=green!20},
+    decision/.style={diamond, minimum width=3cm, minimum height=1cm, text 
+centered, draw=black, fill=yellow!20},
+    arrow/.style={thick,->,>=stealth}
+]
+
+% Nodes
+\node (incoming) [startstop] {Incoming UDP Packet};
+\node (parse) [process, below=of incoming] {Parse msg\_type};
+\node (dispatch) [decision, below=of parse] {Dispatch to Handler};
+\node (meta) [process, below left=1cm and 0.5cm of dispatch] {META\_REQ → 
+handle\_meta\_req()};
+\node (data) [process, below=of dispatch] {DATA\_RANGE\_REQ → 
+handle\_data\_range\_req()};
+\node (retrans) [process, below right=1cm and 0.5cm of dispatch] {RETRANS\_REQ 
+→ handle\_retrans\_req()};
+\node (build) [process, below=3cm of dispatch] {Handler builds response 
+message(s)};
+\node (send) [startstop, below=of build] {Send DATA\_PACKET(s) or ERROR};
+
+% Arrows
+\draw [arrow] (incoming) -- (parse);
+\draw [arrow] (parse) -- (dispatch);
+\draw [arrow] (dispatch) -| node[above, pos=0.25] {0x01} (meta);
+\draw [arrow] (dispatch) -- node[right] {0x03} (data);
+\draw [arrow] (dispatch) -| node[above, pos=0.25] {0x04} (retrans);
+\draw [arrow] (meta) |- (build);
+\draw [arrow] (data) -- (build);
+\draw [arrow] (retrans) |- (build);
+\draw [arrow] (build) -- (send);
+
+\end{tikzpicture}
+\caption{Server Operation Flow}
+\label{fig:server-operation}
+\end{figure}
+
+Concurrency in the server deserves special attention. While Python's Global 
+Interpreter Lock (GIL) prevents true parallel execution of Python code, the 
+server's I/O-bound nature (waiting for network, disk, or hash computations) 
+allows reasonable concurrency through Python's asynchronous I/O. More 
+importantly, the stateless design means that even if multiple requests arrive 
+in quick succession, they can be processed in any order without correctness 
+issues. The server does implement a simple form of request serialization for 
+logging and statistics to avoid interleaved output.
+
+The server includes comprehensive logging via a custom \texttt{Logger} class 
+that supports different log levels (DEBUG, INFO, WARNING, ERROR), colored 
+console output, and optional file logging. This was invaluable during 
+development for debugging protocol issues and understanding request patterns. 
+Statistics tracking counts requests by type, errors, and bytes transferred, 
+providing at-a-glance insight into server operation.
+
+Error handling follows defensive programming principles. All network data is 
+validated before processing: message type must be known, file IDs must exist, 
+chunk indices must be in bounds, request sizes must match expected formats. 
+Invalid requests receive ERROR responses with specific error codes rather than 
+causing exceptions. This robustness proved essential when the xv6 client had 
+bugs during development---the server logged the errors but continued operating.
+
+\section{xv6 Client Implementation}
+The xv6 client implementation provides both low-level protocol handling and 
+high-level convenience wrappers. The core is the \texttt{llm\_fetch\_file()} 
+function in \texttt{user/ftpclient.c}, which implements the complete transfer 
+protocol and returns a pointer to the loaded file data.
+
+The client maintains transfer state in a \texttt{transfer\_ctx\_t} structure:
+
+\begin{lstlisting}[language=C]
+typedef struct {
+    char *file_buf;          // Buffer for reassembled file
+    char *received;          // Bitmap (1 byte per chunk, 1=received)
+    int file_size;           // Total file size in bytes
+    int total_chunks;        // Number of chunks (ceil(file_size/512))
+    unsigned char file_sha256[32];  // Expected SHA-256 from server
+} transfer_ctx_t;
+\end{lstlisting}
+
+The \texttt{received} bitmap uses one byte per chunk (not one bit) for 
+simplicity---checking and setting bits is simpler with bytes, and memory 
+overhead is acceptable (e.g., 60MB file = $\sim$120K chunks = $\sim$120KB 
+bitmap). The bitmap enables duplicate detection (ignore \texttt{DATA\_PACKET} 
+if already received) and missing chunk identification.
+
+\texttt{llm\_fetch\_file()} follows the three-phase pattern:
+\begin{enumerate}
+    \item \textbf{Metadata retrieval:} Calls \texttt{llm\_meta\_request()} 
+which sends \texttt{META\_REQ} and waits for \texttt{META\_RESP}. Uses timeout 
+simulation (spin loop with counter) since xv6's \texttt{recv()} has no timeout 
+parameter. On success, allocates \texttt{file\_buf} and \texttt{received} 
+bitmap.
+    
+    \item \textbf{Batch transfer loop:} For each batch of chunks (typically 8 
+chunks = 4KB):
+    \begin{itemize}
+        \item Send \texttt{DATA\_RANGE\_REQ} for the batch
+        \item Receive \texttt{DATA\_PACKET}s with timeout simulation
+        \item For each packet: validate, check duplicate (via bitmap), copy to 
+correct position in \texttt{file\_buf}, mark received
+        \item After timeout or all expected packets received, identify missing 
+chunks in batch
+    \end{itemize}
+    
+    \item \textbf{Retransmission handling:} For missing chunks, send 
+\texttt{RETRANS\_REQ} with specific indices. Repeat up to 
+\texttt{MAX\_RETRY\_ROUNDS} (typically 3). After all retries, if still missing 
+chunks, transfer fails.
+    
+    \item \textbf{Integrity verification:} Compute SHA-256 of 
+\texttt{file\_buf}, compare with server's hash from metadata. If match, return 
+buffer; otherwise, free buffers and return NULL.
+\end{enumerate}
+
+The client implements a simple network abstraction with functions for each 
+protocol operation:
+\begin{itemize}
+    \item \texttt{llm\_meta\_request()}: Send \texttt{META\_REQ}, receive and 
+parse \texttt{META\_RESP}
+    \item \texttt{llm\_data\_range\_request()}: Send \texttt{DATA\_RANGE\_REQ}, 
+receive multiple \texttt{DATA\_PACKET}s
+    \item \texttt{llm\_retrans\_request()}: Send \texttt{RETRANS\_REQ}, receive 
+\texttt{DATA\_PACKET}s for missing chunks
+    \item \texttt{process\_data\_packet()}: Parse \texttt{DATA\_PACKET}, 
+validate, copy to buffer
+\end{itemize}
+
+These functions handle byte order conversion (network to host), buffer 
+management, and error checking. They use xv6's system calls: \texttt{bind()} to 
+acquire a UDP port, \texttt{send()} to transmit, \texttt{recv()} to receive, 
+and \texttt{unbind()} to release the port.
+
+A subtle but important aspect is port management. Each transfer needs a UDP 
+port for receiving server responses. The client binds to a port (calculated as 
+10000 + process ID \% 1000 for uniqueness), uses it for the entire transfer, 
+then unbinds. This ensures clean resource management even if transfer fails. 
+Without proper unbind, ports would leak, eventually exhausting available ports.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node distance=1.2cm,
+    layer/.style={rectangle, draw=black, thick, minimum width=9cm, minimum 
+height=0.8cm},
+]
+
+% Layers
+\node[layer, fill=blue!20] (app) {Application Layer (testftp.c)};
+\node[layer, fill=green!20, below=-0.5pt of app] (wrapper) {LLM Wrappers 
+(fetch\_model\_weights/\_tokenizer)};
+\node[layer, fill=yellow!20, below=-0.5pt of wrapper] (core) {Transfer Engine 
+(llm\_fetch\_file)};
+\node[layer, fill=orange!20, below=-0.5pt of core] (protocol) {Protocol Core 
+(META/DATA/RETRANS requests)};
+\node[layer, fill=red!20, below=-0.5pt of protocol] (syscall) {System Calls 
+(send/recv/bind/unbind)};
+
+% Left side labels
+\node[align=right, left=0.1cm of app] {User Program};
+\node[align=right, left=0.1cm of wrapper] {LLM Interface};
+\node[align=right, left=0.1cm of core] {Transfer Logic};
+\node[align=right, left=0.1cm of protocol] {Message Handling};
+\node[align=right, left=0.1cm of syscall] {Kernel API};
+
+\end{tikzpicture}
+\caption{FTP Client Library Architecture Layers}
+\label{fig:ftpclient-architecture}
+\end{figure}
+
+
+\section{Error Handling and Fault Tolerance}
+Network communication inherently involves partial failures: packets may be 
+lost, duplicated, reordered, or corrupted. The client-server implementation 
+includes multiple layers of error handling to ensure robust operation.
+
+UDP includes a 16-bit checksum that detects most corruption during 
+transmission. The network stack (in xv6 kernel or host OS) discards packets 
+with invalid checksums, so they never reach the application. For corruption 
+that bypasses this check (statistically rare), the SHA-256 hash at file level 
+provides detection.
+
+The protocol defines an ERROR message type for reporting protocol violations: 
+unknown file ID, malformed request, out-of-range chunk index, etc. When the 
+server detects such errors, it sends an ERROR response rather than processing 
+the invalid request. The client handles ERROR by logging (if debugging enabled) 
+and either retrying with corrected parameters or aborting the transfer.
+
+Packet loss is handled through timeout and retransmission. The client 
+implements timeout simulation: after sending a request, it calls 
+\texttt{recv()} in a loop up to \texttt{MAX\_RECEIVE\_SPINS} times. If no 
+response arrives within this limit, it assumes packet loss and proceeds to 
+retransmission phase. This crude timeout works because QEMU's virtual network 
+has predictable latency; real networks would need more sophisticated timeout 
+estimation.
+
+Duplication (receiving the same chunk multiple times) is handled via the 
+\texttt{received} bitmap. When a \texttt{DATA\_PACKET} arrives, the client 
+checks if the chunk index is already marked received; if so, it ignores the 
+duplicate packet. This is simple and effective, though it doesn't handle 
+malicious duplication (not a concern in our environment).
+
+Reordering (packets arriving out of order) is naturally handled because chunks 
+are placed by index, not arrival order. The bitmap tracks which indices have 
+arrived, so chunks can be placed correctly regardless of arrival order. This 
+makes the protocol robust to reordering without explicit sequence numbers.
+
+Memory allocation failures are handled gracefully. If \texttt{malloc()} fails 
+for \texttt{file\_buf} or \texttt{received} bitmap, the transfer aborts with 
+appropriate error message. Network resource failures (can't bind port, send 
+fails) similarly cause clean abort. These checks prevent the client from 
+continuing in an invalid state.
+
+The SHA-256 hash provides strong integrity verification. Even if all other 
+mechanisms fail to detect corruption, the hash comparison at the end will catch 
+it. The server computes the hash once at startup; the client computes it after 
+reassembly; comparison detects any differences. This is cryptographically 
+strong---finding different data with the same hash is computationally 
+infeasible.
+
+When errors persist beyond retry limits, the system fails gracefully rather 
+than hanging. The client reports the error (e.g., "Failed to receive chunk 42 
+after 3 retries") and frees allocated resources. This allows higher-level code 
+to decide whether to retry the entire transfer, use a fallback, or report to 
+user.
+
+\section{Concurrency and State Management}
+While our basic implementation uses sequential transfer (one batch at a time), 
+the architecture supports concurrency extensions. The server is stateless, so 
+it can handle multiple clients simultaneously without synchronization issues. 
+Each client request contains complete context, so server threads/processes 
+don't need to share data.
+
+The client could be extended to use parallel transfers---requesting multiple 
+non-overlapping batches simultaneously to better utilize network bandwidth. 
+This would require:
+\begin{enumerate}
+    \item Multiple socket endpoints (different ports) or connection identifier 
+in protocol
+    \item More sophisticated in-flight tracking
+    \item Reassembly buffer synchronization
+\end{enumerate}
+
+Our current implementation uses serial transfer for simplicity, but the 
+protocol design doesn't preclude parallelization. The chunk-based addressing 
+(by index) naturally supports parallel transfers---different clients (or same 
+client with different requests) can ask for different chunks without conflict.
+
+State management follows a clean pattern: server maintains no per-client state; 
+client maintains complete transfer state in \texttt{transfer\_ctx\_t}. This 
+separation simplifies reasoning about the system. Server restart doesn't affect 
+clients beyond causing timeouts---clients will retry and the restarted server 
+will handle new requests. Client failure (crash) doesn't leave server resources 
+allocated---there's no connection to clean up.
+
+The stateless design does have costs: each request must retransmit some 
+information (file ID, chunk indices) that in a stateful protocol could be 
+implied by connection context. However, the overhead is small (a few bytes per 
+request) and the robustness benefits are substantial.
+
+\section{Performance Characteristics and Optimization}
+Performance of the client-server system was measured under various conditions 
+to validate design choices and identify optimization opportunities.
+
+On the QEMU virtual network with no packet loss, transferring a 60MB file 
+(\texttt{stories15M.bin}) takes approximately 60 seconds, achieving roughly 
+1MB/s throughput. This is limited by several factors: QEMU's network emulation 
+overhead, xv6's UDP processing cost, and Python server overhead. While slow 
+compared to local storage or production networks, it's acceptable for our 
+proof-of-concept.
+
+Server memory usage is predictable: it loads entire files into memory, so a 
+60MB model uses $\sim$60MB RAM (plus Python overhead). Client memory usage 
+includes the file buffer (60MB), received bitmap ($\sim$120KB), and network 
+buffers ($\sim$8KB). This fits within QEMU's typical 128MB RAM allocation for 
+xv6.
+
+During transfer, xv6 client CPU usage is high due to timeout simulation (spin 
+loop waiting for packets). This could be improved by adding proper timeout 
+support to xv6's \texttt{recv()} system call. Server CPU usage is 
+minimal---mostly network I/O and memory copying.
+
+Several optimizations improved performance:
+\begin{itemize}
+    \item \textbf{Batch Requests:} Requesting 8 chunks at a time reduces 
+round-trip overhead
+    \item \textbf{Direct Placement:} Chunks copied directly to final buffer 
+position eliminates intermediate buffering
+    \item \textbf{Bitmap Checking:} Fast duplicate detection avoids unnecessary 
+copying
+    \item \textbf{Selective Retransmission:} Only missing chunks retransmitted, 
+not entire batches
+\end{itemize}
+
+\section{Real World}
+
+Production model serving systems use fundamentally different architectures for 
+weight distribution compared to our simple client-server approach, reflecting 
+the scale and performance requirements of real-world deployments.
+
+Industry systems rely on \textbf{HTTP/HTTPS-based protocols} rather than custom 
+UDP protocols. Hugging Face Hub, the dominant model repository, uses standard 
+REST APIs over HTTPS with resumable downloads via HTTP range requests. When a 
+client requests a model, it can specify byte ranges (e.g., "bytes=0-1048575" 
+for the first megabyte), allowing interrupted downloads to resume from the 
+break point rather than restarting. The underlying protocol is HTTP/1.1 or 
+HTTP/2 with TCP providing reliable, ordered delivery---eliminating the need for 
+application-level chunk tracking and retransmission logic. Authentication uses 
+OAuth 2.0 tokens, and integrity verification relies on cryptographic signatures 
+or published checksums (SHA-256, MD5) rather than inline hash transmission.
+
+For high-performance deployments, \textbf{Content Delivery Networks (CDNs)} 
+distribute model weights globally. Services like Cloudflare, Fastly, and AWS 
+CloudFront cache popular models at edge locations worldwide. When a client in 
+Tokyo requests Llama-2-7B, the CDN serves it from a nearby cache rather than 
+the origin server in California, reducing latency from 150ms to 10ms and 
+bandwidth costs for the origin. CDNs handle millions of concurrent requests 
+through sophisticated load balancing, automatic failover, and DDoS protection. 
+Hugging Face, for instance, uses Cloudflare to distribute models to its user 
+base, with popular models cached across 250+ global edge locations.
+
+The third major difference is \textbf{model sharding and parallel loading}. 
+Large models like GPT-3 or Llama-2-70B are split across multiple files (often 
+hundreds) to enable parallel downloads and selective loading. PyTorch's 
+distributed training framework saves models as multiple checkpoint files---one 
+per layer or model shard. Inference servers download these shards in parallel 
+using multiple TCP connections, fully utilizing available bandwidth. Libraries 
+like Hugging Face Transformers implement streaming loading: the model begins 
+inference using early layers while later layers continue downloading, reducing 
+time-to-first-token from minutes to seconds for large models.
+
+Our xv6 implementation demonstrates the fundamental client-server pattern with 
+custom reliability over UDP, but production systems leverage mature HTTP 
+infrastructure, global CDN distribution, and parallel loading to achieve the 
+scale, performance, and reliability required for serving millions of users.

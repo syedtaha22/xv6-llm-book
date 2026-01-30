@@ -1,1 +1,288 @@
-\chapter{Math Library}
+% p1-chp05-math.tex
+\chapter{xmath --- Mathematical Library for xv6}
+\label{chp:xmath}
+
+Large Language Models, like most neural networks, are fundamentally 
+mathematical constructs. Their inference involves extensive computation of 
+transcendental functions: exponential functions for attention mechanisms and 
+activation functions, trigonometric functions for positional encodings, square 
+roots for normalization, and hyperbolic tangents for nonlinearities. When we 
+began porting \texttt{llama2.c} to xv6, we quickly realized that the operating 
+system provided no mathematical library whatsoever---not even basic functions 
+like \texttt{sqrtf} or \texttt{expf}. This chapter documents the creation of 
+\textbf{xmath}, a complete single-precision floating-point mathematical library 
+designed specifically for xv6's constrained environment.
+
+The challenge was multidimensional. First, we needed to implement 
+mathematically complex functions with sufficient accuracy for neural network 
+inference---errors in activation functions can propagate and significantly 
+affect model outputs. Second, performance mattered: LLM inference involves 
+millions of function calls, so each function needed to be reasonably efficient. 
+Third, we had to work within xv6's limitations: no external libraries, minimal 
+memory footprint, and compatibility with RISC-V's floating-point instruction 
+set enabled in Chapter~\ref{chp:fpu-support}. Our solution balances these 
+concerns through careful algorithm selection, range reduction techniques, and 
+hardware exploitation where available.
+
+\section{Algorithmic Foundation: Range Reduction and Polynomial Approximation}
+Before detailing individual functions, it's essential to understand the common 
+algorithmic techniques that underpin our implementations. These methods enable 
+accurate computation of transcendental functions within constrained 
+environments.
+
+\textbf{Range reduction} transforms function arguments from potentially large 
+domains into small intervals where approximation is feasible. For periodic 
+functions like sine and cosine, we reduce modulo $2\pi$. For exponential 
+functions, we decompose the argument using logarithmic identities.
+
+\textbf{Polynomial approximation} replaces complex transcendental functions 
+with polynomials that approximate them over reduced intervals. We use 
+\textit{minimax polynomials}---polynomials optimized to minimize maximum error 
+over the approximation interval. These provide better accuracy than Taylor 
+series expansions, especially near interval boundaries.
+
+\textbf{Horner's method} evaluates polynomials efficiently using nested 
+multiplication: instead of computing $a_0 + a_1 x + a_2 x^2 + \cdots + a_n x^n$ 
+directly (requiring $O(n^2)$ operations), we compute $a_0 + x(a_1 + x(a_2 + 
+\cdots + x(a_n)))$ with only $O(n)$ operations. This reduces computational cost 
+and improves numerical stability by minimizing rounding errors.
+
+These three techniques---range reduction, polynomial approximation, and 
+Horner's method---form the foundation for all transcendental functions in 
+xmath. Now we examine how they apply to specific functions essential for LLM 
+inference.
+
+\section{The Square Root Function: xsqrtf}
+The square root function demonstrates our principle of leveraging hardware 
+capabilities when available. In xv6 targeting RISC-V with the F extension, we 
+have access to the \texttt{fsqrt.s} instruction, which computes 
+single-precision square root in hardware. This instruction is both faster and 
+more accurate than any software implementation. %, and it handles all IEEE-754 
+edge cases automatically.
+
+\begin{lstlisting}[language=C]
+// Implementation of xsqrtf function
+float xsqrtf(float x) {
+    // Handle special cases
+    if (x < 0.0f) return NAN;       // Negative input: NaN
+    if (isinf(x)) return INFINITY; 
+    
+    float result;
+    // Use hardware square root instruction
+    asm volatile("fsqrt.s %0, %1" : "=f"(result) : "f"(x));
+    return result;
+}
+\end{lstlisting}
+
+These special-case checks precede the hardware instruction because they're 
+cheaper than invoking \texttt{fsqrt.s} and provide more predictable results for 
+boundary values. The inline assembly syntax ensures the compiler emits the 
+\texttt{fsqrt.s} instruction with proper register constraints.
+
+This hardware-centric approach contrasts with software methods like 
+Newton-Raphson iteration or the Quake III inverse square root algorithm. While 
+those algorithms are pedagogically interesting and necessary on systems without 
+hardware square root support, they're slower and less accurate on RISC-V with 
+the F extension. Our choice exemplifies a key principle in systems programming: 
+use hardware capabilities when available.
+
+\section{Exponential Function: xexpf}
+The exponential function $e^x$ is mathematically defined as the infinite series 
+$$\sum_{n=0}^{\infty} x^n / n!$$
+but direct series evaluation is computationally expensive and numerically 
+unstable for large $|x|$. Our implementation uses range reduction followed by 
+polynomial approximation.
+
+We decompose $x$ as
+$$ x = k \cdot \ln2 + r$$
+where, $k$ is an integer and $|r| \leq \ln2/2$. Then,
+$$e^x = e^{k \ln2 + r} = 2^k \cdot e^r$$
+The reduction step computes $k = \lfloor\tfrac{x}{\ln 2} \rfloor$
+and $r = x - k\ln2$ using carefully rounded constants to minimize reduction 
+error.
+
+For $e^r$ with the reduced argument, we use an 11th-degree minimax polynomial 
+approximation that provides accuracy better than $10^{-7}$ across the interval 
+$[-0.3466, 0.3466]$. We evaluate this polynomial using Horner's method for 
+efficiency and numerical stability.
+
+The final multiplication by $2^k$ exploits floating-point representation: since 
+IEEE-754 numbers are represented as $\text{sign} \times \text{mantissa} \times 
+2^{\text{exponent}}$, multiplying by $2^k$ simply means adding $k$ to the 
+exponent field. We accomplish this through bit manipulation:
+
+\begin{lstlisting}[language=C]
+// After computing y = e^r via polynomial approximation
+int i;
+memcpy(&i, &y, sizeof(float));  // Avoid strict aliasing violation
+i += (k << 23);                  // Add k to exponent field
+memcpy(&y, &i, sizeof(float));
+\end{lstlisting}
+
+This approach is significantly faster than computing $y \times 
+\texttt{powf}(2.0\texttt{f}, k)$ and avoids additional rounding error. The 
+complete \texttt{xexpf} implementation achieves both good performance (30-50 
+cycles) and high accuracy (relative error $< 10^{-7}$).
+
+\section{Trigonometric Functions: xsinf and xcosf}
+Trigonometric functions present unique challenges due to their periodic nature. 
+A naive Taylor series implementation would require hundreds of terms for large 
+arguments, and direct polynomial approximation over $(-\infty, \infty)$ is 
+impossible. Our solution employs two-stage range reduction.
+
+First-stage reduction uses periodicity: $\sin(x + 2\pi) = \sin(x)$. We compute, 
+$$\text{r} = x - \lfloor x/2\pi \rfloor \times 2\pi$$
+to bring $x$ into $[0, 2\pi)$. This uses the mathematical property that 
+$\lfloor x/(2\pi) \rfloor$ gives the number of complete periods.
+
+Second-stage reduction uses quadrant symmetry to further reduce to $[0, 
+\pi/2]$. The unit circle is symmetric across both axes, so we can compute sine 
+for any angle using sine for an angle in the first quadrant plus appropriate 
+sign changes. For example, an angle in quadrant II ($\pi/2$ to $\pi$) satisfies 
+$\sin(x) = \sin(\pi - x)$, and since $\pi - x$ is in quadrant I, we compute it 
+using our approximation.
+
+After reduction to $[0, \pi/2]$, we approximate using minimax polynomials. For 
+sine, we use an 11th-degree odd polynomial (only odd powers, since sine is odd: 
+$\sin(-x) = -\sin(x)$). For cosine, we use a 10th-degree even polynomial. Both 
+are evaluated using Horner's method.
+
+The polynomial coefficients, while derived from Taylor series expansions, have 
+been optimized through the Remez algorithm to minimize maximum error over the 
+approximation interval. This polynomial approximation achieves accuracy better 
+than $10^{-7}$ for all inputs after proper range reduction.
+
+\section{Hyperbolic Tangent: xtanhf}
+The hyperbolic tangent function, 
+$$\tanh(x) = \frac{e^x - e^{-x}}{e^x + e^{-x}}$$
+is used as an activation function in neural networks. Direct computation 
+suffers from numerical issues: for large positive $x$, $e^x$ overflows to 
+infinity, and for large negative $x$, $e^{-x}$ overflows.
+
+Our implementation employs two optimizations. First, asymptotic clamping: for 
+$|x| > 5$, $\tanh(x)$ differs from $\pm 1$ by less than $10^{-4}$, so we return 
+1.0 or -1.0 directly. This avoids expensive exponential computations for 
+effectively saturated inputs.
+
+Second, for intermediate values, we use the mathematically equivalent form 
+$$\tanh(x) = \frac{e^{2x} - 1}{e^{2x} + 1}$$
+This has better numerical properties than the original definition: it requires 
+only one exponential computation ($e^{2x}$) instead of two ($e^x$ and 
+$e^{-x}$), and it avoids catastrophic cancellation when $x$ is small (where 
+both $e^x$ and $e^{-x}$ are close to 1).
+
+The choice of 5.0 as the clamping threshold balances accuracy and performance. 
+At $x = 5$, $\tanh(5) \approx 0.9999092$, so returning 1.0 introduces error of 
+about $9 \times 10^{-5}$, acceptable for neural network applications.
+
+\section{Natural Logarithm: xlogf}
+The natural logarithm function $\ln(x)$ is mathematically defined only for $x > 
+0$. Our implementation uses argument reduction similar to \texttt{xexpf} but in 
+reverse. We decompose $x = m \times 2^k$, where $m \in [0.5, 1)$ and $k$ is an 
+integer. Then,
+$$\ln(x) = \ln(m) + k \cdot \ln2$$
+The mantissa $m$ is obtained by manipulating the floating-point representation: 
+we extract the exponent field to get $k$, then set the exponent to 127 (biased 
+exponent for 1.0) to get $m$.
+For $\ln(m)$ with $m \in [0.5, 1)$, we use a polynomial approximation in terms 
+of $z = m - 1$. 
+
+\textit{Note that $z \in [-0.5, 0)$, a reasonably small interval for polynomial 
+approximation. }
+
+\noindent
+We use a 9th-degree minimax polynomial that approximates $\ln(1 + z)$ directly, 
+which is more efficient than the slowly converging Taylor series $z - z^2/2 + 
+z^3/3 - \cdots$ near $z = -0.5$.
+
+The constant $\ln(2)$ is precomputed to high precision (0.6931471805599453). 
+Adding $k \cdot \ln(2)$ completes the computation. This method provides 
+accuracy better than $10^{-7}$ for all positive inputs, handling the full range 
+from denormalized numbers to infinity.
+
+\section{Power Function: xpowf}
+The power function $x^y$ is mathematically complex, with different behaviors 
+across domains. Our implementation uses the logarithmic identity 
+$$x^y = e^{y \cdot \ln(x)}$$
+delegating to \texttt{xexpf} and \texttt{xlogf}. While conceptually simple, 
+careful handling of edge cases is essential.
+
+The function begins with special cases: if $x = 0$, we handle three subcases 
+(undefined for $y = 0$, zero for $y > 0$, infinity for $y < 0$); if $x = 1$, 
+any power is 1; if $y = 0$ (and $x \neq 0$), the result is 1. These early 
+returns handle common cases quickly.
+
+For negative $x$, we determine if $y$ is an integer by checking if $y = 
+\texttt{floorf}(y)$ within tolerance. If $y$ is an integer, we compute $|x|^y$ 
+and apply sign based on whether $y$ is odd or even. If $y$ is not an integer, 
+$x^y$ is mathematically undefined for real numbers, so we return NaN. For 
+positive $x$, we compute $e^{y \cdot ln(x)}$.
+
+The logarithmic identity approach is numerically stable for most inputs, though 
+it can suffer from cancellation errors when $x$ is very close to 1. In 
+practice, \texttt{llama2.c} doesn't frequently compute such powers, making this 
+limitation acceptable.
+
+\section{Auxiliary Functions and Constants}
+Beyond core transcendental functions, xmath includes several auxiliary 
+functions. \texttt{xfabsf} returns absolute value by checking if the input is 
+negative and negating if so. \texttt{xfloorf} computes the floor function---for 
+non-negative inputs via truncation, for negative inputs by subtracting 1 if not 
+already an integer.
+
+We define essential mathematical constants with high precision in 
+\texttt{user/xmath.h}: $\pi$, $\pi/2$, $\ln2$, and $1/\ln2$. Using sufficient 
+digits ensures rounding to single-precision yields correctly rounded values 
+(e.g., $\pi$ becomes exactly 0x40490FDB).
+
+\section{Testing and Validation}
+Testing mathematical functions requires verifying several correctness aspects: 
+special values (0, $\pm\infty$, NaN), boundary cases, monotonicity, symmetry 
+properties, and accuracy across domains. The test suite in \texttt{testxmath.c} 
+addresses all these aspects.
+
+For special values, we verify IEEE-754 compliance (e.g., \texttt{xsqrtf(-1.0f)} 
+returns NaN). For boundary cases, we test near critical points (e.g., angles 
+near $\pi/2$ for sine). Accuracy testing compares our implementations against 
+GNU C library references across thousands of sample points, verifying errors 
+remain below thresholds (e.g., $10^{-6}$ relative error for \texttt{xexpf}).
+
+We also test mathematical properties: $\sin(-x) == -\sin(x)$ (odd symmetry), 
+$\exp(a+b) \approx \exp(a) \times \exp(b)$ within tolerance. These 
+property-based tests catch implementation errors not revealed by pointwise 
+testing.
+
+Performance measurement uses cycle counting, revealing that \texttt{xsqrtf} 
+takes few cycles (hardware instruction latency) while \texttt{xexpf} takes 
+$\sim$50 cycles---acceptable for LLM inference where it's not the bottleneck.
+
+\section{Real World}
+The creation of xmath for xv6 illustrates important principles in computational 
+mathematics and systems programming. First, it demonstrates that 
+resource-constrained environments can support sophisticated mathematical 
+functions with good accuracy and performance using techniques like range 
+reduction and polynomial approximation---the same methods used in production 
+libraries like fdlibm, simplified for educational clarity.
+
+Second, xmath shows how mathematical software must adapt to hardware 
+capabilities. On RISC-V with the F extension, we use hardware square root; on 
+systems without it, software implementations would be necessary. This 
+hardware/software co-design is fundamental to efficient systems.
+
+Third, the library highlights numerical stability importance in scientific 
+computing. Neural networks are particularly sensitive to numerical errors 
+because small perturbations amplify through many layers.  Our implementation 
+choices---like using the stable form $\frac{e^{2x} - 1}{e^{2x} + 1}$ for 
+\texttt{tanh} instead of the mathematically equivalent but numerically unstable 
+$\frac{e^x - e^{-x}}{e^x + e^{-x}}$---demonstrate practical numerical analysis.
+
+The xmath library represents a complete single-precision floating-point 
+mathematical foundation for xv6, providing transcendental functions required by 
+modern machine learning frameworks like \texttt{llama2.c}. Through careful 
+algorithm selection, range reduction techniques, and exploitation of RISC-V 
+hardware capabilities, we achieve accuracy sufficient for neural network 
+inference (relative errors $< 10^{-7}$) while maintaining reasonable 
+performance in xv6's constrained environment. This library transforms xv6 from 
+a system limited to integer arithmetic into one capable of sophisticated 
+numerical computation---establishing the mathematical foundation necessary for 
+implementing LLM inference, which we explore in subsequent chapters.

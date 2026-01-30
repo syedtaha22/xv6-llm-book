@@ -1,1 +1,319 @@
+% p1-chp02-fpu.tex
 \chapter{Enabling the FPU}
+\label{chp:fpu-support}
+
+The RISC-V architecture includes extensive support for floating-point 
+operations through its F (single-precision) and D (double-precision) 
+extensions, but xv6, as a minimalist educational operating system, originally 
+provided no support for this hardware capability. This omission presented a 
+fundamental barrier to running computational workloads like Large Language 
+Models, which depend heavily on floating-point arithmetic for matrix 
+multiplications, activation functions, and normalization operations. This 
+chapter documents our implementation of comprehensive FPU support in xv6, from 
+boot-time initialization to context switching and user-space accessibility.
+
+The challenge was not merely enabling the hardware but integrating it properly 
+into xv6's process model. Floating-point registers represent additional process 
+state that must be saved and restored during context switches. Unlike 
+general-purpose registers which are always saved, FPU registers present an 
+optimization opportunity through lazy saving---only processes that actually use 
+floating-point instructions should incur the overhead of saving 32 
+floating-point registers (each 64 bits in the D extension, plus the 
+Floating-Point Control and Status Register). Our implementation balances 
+correctness with performance, providing full IEEE-754 compliance while 
+minimizing impact on integer-only workloads.
+
+Beyond the kernel modifications, we also extended xv6's user-space environment 
+to support floating-point operations. This included adding floating-point 
+formatting to \texttt{printf}, creating test programs to verify correctness, 
+and ensuring proper isolation between processes' floating-point states. The 
+complete implementation transforms xv6 from an integer-only system into one 
+capable of supporting sophisticated numerical computations, forming the 
+foundation for running LLMs and other scientific workloads.
+
+\section{Boot-Time FPU Initialization}
+The first step in enabling FPU support is proper initialization during system 
+boot. The RISC-V architecture controls FPU accessibility through the FS 
+(Floating-point Status) field in the \texttt{mstatus} (Machine Status) 
+register. This 2-bit field has four possible states: 00 (Off/Disabled), 01 
+(Initial, clean state), 10 (Clean, but potentially enabled), and 11 (Dirty, 
+state has been modified). The operating system must set this field 
+appropriately to grant user processes access to the FPU while maintaining 
+control for context switching.
+
+Our implementation adds an \texttt{fpu\_init()} function in 
+\texttt{kernel/start.c} that runs early in the boot process, before switching 
+to supervisor mode. This function sets the FS field to \texttt{FPU\_ENABLE} 
+(binary 11), which globally enables the FPU for all privilege modes. We define 
+constants for the different FS states to make the code self-documenting:
+
+\begin{lstlisting}[language=C]
+#define FPU_DISABLE (0UL << 13)  // FS = 00
+#define FPU_LAZY    (1UL << 13)  // FS = 01  
+#define FPU_ENABLE  (3UL << 13)  // FS = 11
+\end{lstlisting}
+
+The initialization also zeros the Floating-Point Control and Status Register 
+(FCSR) to set default rounding modes (round-to-nearest-even, as per IEEE-754) 
+and clear any exception flags. This is done through a helper function 
+\texttt{w\_fcsr(0)} that writes to the \texttt{fcsr} control register using the 
+RISC-V \texttt{csrw} (Control and Status Register Write) instruction. We 
+provide complementary functions to read and write both \texttt{mstatus} and 
+\texttt{fcsr}, using inline assembly to access these privileged registers %:
+
+% \begin{lstlisting}[language=C]
+% static inline void w_fcsr(uint64 x) {
+%     asm volatile("csrw fcsr, %0" : : "r" (x));
+% }
+
+% static inline uint64 r_fcsr() {
+%     uint64 x;
+%     asm volatile("csrr %0, fcsr" : "=r" (x));
+%     return x;
+% }
+% \end{lstlisting}
+
+These low-level access functions are placed in \texttt{kernel/riscv.h} 
+alongside other architecture-specific definitions. They follow xv6's existing 
+pattern for register access while extending it to include floating-point 
+control registers. The initialization ensures that when the first user process 
+runs, it has full access to the FPU with predictable, standardized behavior.
+
+\section{Extending the Trapframe for FPU State}
+In xv6, the trapframe structure represents the complete processor state that 
+must be saved when transitioning from user mode to kernel mode (during system 
+calls, interrupts, or exceptions). Originally, this structure contained only 
+the integer registers, program counter, and status registers. To support 
+floating-point operations, we must extend it to include all floating-point 
+state.
+
+We modify the \texttt{trapframe} in \texttt{kernel/proc.h} to include the 32 
+floating-point registers \texttt{f0} through \texttt{f31} and the \texttt{fcsr} 
+register. The layout is carefully designed to maintain alignment and minimize 
+padding:
+
+\begin{lstlisting}[language=C]
+struct trapframe {
+  // ... existing integer registers ...
+  
+  // Floating-point registers
+  /* 288 */ uint64 f0;
+  /* 296 */ uint64 f1;
+  // ... f2 through f30 ...
+  /* 536 */ uint64 f31;
+  
+  // Floating-point control and status register
+  /* 544 */ uint64 fcsr;
+  
+  // ... remaining trapframe fields ...
+};
+\end{lstlisting}
+
+The comments indicate byte offsets from the start of the structure, which is 
+crucial for the assembly code in \texttt{kernel/trampoline.S} that saves and 
+restores these registers. Each \texttt{uint64} can hold either a 
+single-precision value (in the lower 32 bits) or a double-precision value. For 
+the F extension only (single-precision), the upper 32 bits would be unused, but 
+we allocate full 64-bit slots for simplicity and forward compatibility with the 
+D extension.
+
+The addition of 33 new fields (32 registers plus \texttt{fcsr}) increases the 
+size of each process's trapframe, which impacts memory usage. However, this is 
+a necessary cost for FPU support. In a more sophisticated implementation, we 
+might allocate the FPU state separately and only for processes that use 
+floating-point, but xv6's simplicity favors the uniform approach where every 
+process has space for FPU state in its trapframe, even if it never uses 
+floating-point instructions.
+
+\section{Context Switching with FPU State}
+The most complex aspect of FPU support is managing the floating-point registers 
+during context switches. When the kernel switches from one process to another, 
+it must save the current process's FPU state and restore the next process's 
+state. This happens in the trampoline code (\texttt{kernel/trampoline.S}), 
+which contains the low-level assembly that executes during transitions between 
+user and kernel space.
+
+We modify two key sections of the trampoline: \texttt{uservec} (entering the 
+kernel) and \texttt{userret} (returning to user space). In \texttt{uservec}, 
+after saving the integer registers, we add instructions to save all 
+floating-point registers:
+
+\begin{lstlisting}[language={[x86masm]Assembler}]
+# Save floating-point registers
+fsd f0, 288(a0)    # a0 points to trapframe
+fsd f1, 296(a0)
+# ... repeat for f2 through f30 ...
+fsd f31, 536(a0)
+
+# Save fcsr
+csrr t0, fcsr
+sd t0, 544(a0)
+\end{lstlisting}
+
+The \texttt{fsd} (Floating-point Store Double) instruction stores each 64-bit 
+floating-point register to the designated offset in the trapframe. We use 
+double-word stores even for single-precision values for consistency. The 
+\texttt{fcsr} is saved using the \texttt{csrr} (Control and Status Register 
+Read) instruction followed by a regular store.
+
+In \texttt{userret}, we perform the reverse operation before returning to user 
+space:
+
+\begin{lstlisting}[language={[x86masm]Assembler}]
+# Restore floating-point registers
+fld f0, 288(a0)
+fld f1, 296(a0)
+# ... repeat for f2 through f30 ...
+fld f31, 536(a0)
+
+# Restore fcsr
+ld t0, 544(a0)
+csrw fcsr, t0
+\end{lstlisting}
+
+The \texttt{fld} (Floating-point Load Double) instructions restore each 
+register from the trapframe. Importantly, this restoration happens after the 
+kernel has potentially modified the trapframe (e.g., for system call return 
+values) but before the final \texttt{sret} instruction that returns to user 
+mode.
+
+One subtlety is the interaction with lazy FPU state saving. In a more optimized 
+implementation, we would check the \texttt{mstatus.FS} field before saving or 
+restoring FPU state. If the field is "Off" or "Initial", we could skip the 
+save/restore entirely for processes that haven't used the FPU. Our current 
+implementation always saves and restores, which is simpler but less efficient. 
+The infrastructure is in place for lazy saving---we save the state 
+unconditionally, so adding the check would be straightforward.
+
+\section{User-Space Floating-Point Support}
+With the kernel properly managing FPU state, user programs can now use 
+floating-point instructions. However, xv6's user-space libraries needed 
+enhancement to support floating-point operations fully. The most visible 
+addition is floating-point formatting in \texttt{printf}.
+
+xv6's original \texttt{printf} implementation in \texttt{user/printf.c} 
+supported only integer and string formatting. We add \texttt{\%f} format 
+specifier support through a new \texttt{printfdouble()} function. This function 
+handles the conversion of a \texttt{double} value to its decimal representation 
+with configurable precision. The implementation is pragmatic rather than 
+exhaustive: it handles normal numbers, but not all IEEE-754 special cases or 
+sophisticated formatting options like scientific notation.
+
+% \begin{lstlisting}[language=C]
+% // Implementation of printfdouble
+% void printfdouble(double d, int precision) {
+%     if (d < 0) {
+%         putc('-');
+%         d = -d;
+%     }
+    
+%     // Extract integer part
+%     long long int_part = (long long)d;
+%     printf("%lld", int_part);
+    
+%     if (precision > 0) {
+%         putc('.');
+%         // Extract fractional part
+%         double frac = d - int_part;
+%         for (int i = 0; i < precision; i++) {
+%             frac *= 10.0;
+%             int digit = (int)frac;
+%             putc('0' + digit);
+%             frac -= digit;
+%         }
+%     }
+% }
+% \end{lstlisting}
+
+% The approach converts the floating-point number by separating it into integer 
+and fractional components. For the fractional part, it repeatedly multiplies by 
+10 and extracts the next decimal digit. While this method can introduce 
+rounding errors for certain values, it's sufficient for debugging output and 
+progress reporting in \texttt{llama2.c}.
+
+We also modify \texttt{vprintf()} to recognize the \texttt{\%f} format 
+specifier and call \texttt{printfdouble()} with the appropriate arguments 
+extracted from the variable argument list. This follows the existing pattern 
+for other format specifiers, maintaining consistency with xv6's code style.
+
+\section{Comprehensive Testing Suite}
+To validate our FPU implementation, we created an extensive test suite in 
+\texttt{user/fputest.c}. This program exercises the FPU through several 
+categories of tests, each designed to verify specific aspects of correctness:
+
+\begin{enumerate}
+    \item \textbf{Basic Arithmetic:} Tests addition, subtraction, 
+multiplication, and division with carefully chosen values that would reveal 
+common implementation errors. For example, we test that $0.1 + 0.2$ produces a 
+value close to $0.3$ (accounting for floating-point rounding).
+    
+    \item \textbf{Precision Accumulation:} Repeatedly adds a small value 
+($10^{-6}$) 100,000 times and compares against the expected result (0.1). This 
+test exposes cumulative rounding errors and validates that the FPU maintains 
+sufficient precision across many operations.
+    
+    \item \textbf{Special Values:} Tests handling of IEEE-754 special cases: 
+positive and negative infinity (generated by dividing by zero), NaN (Not a 
+Number, generated by $0.0/0.0$), and signed zeros. We verify that operations 
+with these special values produce correct results (e.g., any operation 
+involving NaN yields NaN).
+    
+    \item \textbf{Fork Inheritance and Isolation:} Tests that child processes 
+properly inherit the parent's FPU state on \texttt{fork()} but that 
+modifications in the child don't affect the parent. This validates that context 
+switching correctly isolates processes' floating-point states.
+    
+    \item \textbf{Concurrent Context Switching Stress Test:} Spawns multiple 
+processes that perform intensive floating-point calculations while frequently 
+yielding. This test validates that the FPU state is properly saved and restored 
+even under rapid context switching, and that no state leaks between processes.
+\end{enumerate}
+
+Each test uses epsilon comparisons (comparing if two values differ by less than 
+a small tolerance) rather than exact equality, recognizing that floating-point 
+operations involve rounding.
+
+The testing revealed several subtle issues during development. One early bug 
+involved incorrect restoration order of the \texttt{fcsr} register, which 
+caused rounding mode changes to persist across context switches. Another 
+involved the alignment of floating-point values in the trapframe, which caused 
+crashes on some RISC-V implementations with strict alignment requirements. The 
+comprehensive test suite helped catch these issues before they manifested in 
+more complex applications like \texttt{llama2.c}.
+
+\section{Real World}
+The addition of FPU support to xv6 has implications far beyond enabling LLM 
+inference. It demonstrates how educational operating systems can evolve to 
+support modern computational workloads while maintaining pedagogical clarity. 
+The implementation showcases several important systems concepts:
+
+First, it illustrates the hardware/software interface for specialized processor 
+features. The RISC-V F and D extensions provide powerful floating-point 
+capabilities, but the operating system must properly initialize them, manage 
+their state, and provide access to user programs. Our code shows exactly how 
+this is done, from the boot-time configuration of control registers to the 
+context-switching logic that preserves floating-point state.
+
+Second, the implementation demonstrates trade-offs in system design. We chose 
+simplicity over optimization by always saving/restoring FPU state rather than 
+implementing lazy saving. This decision makes the code easier to understand and 
+debug---a valuable characteristic in an educational context---while still 
+providing correct functionality. Students can see the complete mechanism 
+without the complexity of conditional state management.
+
+Third, the FPU support enables xv6 to run a broader class of applications. 
+Scientific computing, graphics processing, signal analysis, and machine 
+learning all depend on floating-point arithmetic. With FPU support, xv6 becomes 
+a viable platform for experimenting with these domains within a simple, 
+understandable operating system environment.
+
+Finally, the implementation serves as a foundation for the mathematical library 
+discussed in Chapter~\ref{chp:xmath}. With hardware floating-point operations 
+enabled, we could implement efficient mathematical functions that leverage the 
+FPU for transcendental calculations like exponentiation, trigonometric 
+functions, and square roots---all essential for LLM inference.
+
+By adding well-defined, properly tested functionality while maintaining the 
+system's overall simplicity, we extend xv6's usefulness. This balance between 
+capability and comprehensibility is the hallmark of effective systems pedagogy, 
+and the FPU implementation exemplifies it perfectly.

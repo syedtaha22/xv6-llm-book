@@ -1,1 +1,308 @@
 \chapter{Threads}
+\label{chp:threads}
+
+Modern computing systems are fundamentally concurrent. From web servers 
+handling thousands of connections to smartphones running multiple apps 
+simultaneously, the ability to execute multiple instruction streams efficiently 
+is a cornerstone of contemporary operating systems. Threads provide the 
+essential abstraction for this concurrency, enabling multiple execution 
+contexts to share a single address space while maintaining independent control 
+flow. This chapter documents the design and implementation of a comprehensive 
+threading system within the xv6-riscv educational operating system, a critical 
+prerequisite for enabling parallel execution of computationally intensive 
+workloads like Large Language Model inference.
+
+The xv6 operating system, in its original form, is a strictly process-oriented 
+system where each process has its own isolated address space. While this model 
+provides strong isolation and simplicity---ideal for pedagogical purposes---it 
+prevents the exploitation of parallelism within a single application. LLM 
+inference workloads, characterized by massive matrix operations and attention 
+mechanisms, exhibit significant data parallelism that can be harnessed through 
+multithreading. By implementing kernel-level threading primitives in xv6, we 
+bridge this gap, transforming the system from a sequential execution 
+environment into a platform capable of true parallel computation. This 
+implementation not only enables performance improvements for specific workloads 
+but also serves as a valuable case study in extending a minimalist operating 
+system with modern concurrency abstractions while preserving its educational 
+value.
+
+\section{Threading Concepts and Design Philosophy}
+
+The implementation of threading in xv6 required careful consideration of both 
+theoretical concepts and practical constraints. In classical operating system 
+terminology, a thread represents an independent sequence of instructions 
+executing within a process context, sharing the process's address space, file 
+descriptors, and other resources while maintaining private stacks and execution 
+contexts. The threading lifecycle mirrors that of processes: creation, 
+ready-to-run, running, blocked/waiting, and termination.
+
+Operating systems implement threads through various architectural models. 
+User-level threads are managed entirely by user-space libraries without kernel 
+involvement, enabling fast context switches but lacking true parallelism across 
+multiple CPUs since the kernel sees only a single schedulable entity. 
+Kernel-level threads are managed directly by the kernel as schedulable 
+entities, providing true parallelism and integrated resource management at the 
+cost of higher context-switch overhead. Hybrid approaches, like Linux's NPTL 
+(Native POSIX Threads Library), combine user-level scheduling with kernel-level 
+parallelism.
+
+For xv6, we adopted a kernel-level threading model where threads are 
+first-class schedulable entities in the kernel. This design choice provides 
+several advantages essential for our goals: true parallelism across multiple 
+CPUs, integrated scheduling with xv6's existing process scheduler, simplified 
+synchronization using kernel primitives like sleep/wakeup, and proper kernel 
+tracking of thread resources. The implementation preserves xv6's process 
+abstraction while extending it with thread-specific modifications, creating a 
+hierarchical model where processes contain one or more threads, with the first 
+thread (the main thread) serving as the thread group leader.
+
+The fundamental distinction between threads and processes lies in their 
+isolation boundaries. Processes provide complete isolation with separate 
+address spaces, file descriptor tables, and execution contexts, making 
+inter-process communication explicit and expensive. Threads, in contrast, share 
+virtually all resources except for their stack and thread-specific execution 
+state, enabling efficient communication through shared memory but requiring 
+careful synchronization to avoid data races.
+
+Our design adhered to several key principles: minimal kernel modifications to 
+maintain xv6's simplicity, a shared-by-default philosophy following the 
+principle of least surprise for multithreaded programmers, efficient resource 
+management through reference counting, provision of essential synchronization 
+primitives without overwhelming complexity, and backward compatibility ensuring 
+traditional single-threaded processes continue to work unchanged.
+
+\section{System Call Infrastructure and Process Structure Extensions}
+
+The foundation of the threading system begins with establishing the user-kernel 
+interface through new system calls. We introduced three core system calls: 
+\lstinline{thread_create}, \lstinline{thread_join}, and 
+\lstinline{thread_exit}, along with a user-space \lstinline{yield} system call 
+used by synchronization primitives. These were integrated into xv6's system 
+call dispatch mechanism through additions to \lstinline{syscall.c}, with 
+wrappers in \lstinline{sysproc.c} providing the bridge between user-space 
+arguments and kernel implementation. User-space access was enabled through the 
+assembly stub generator (\lstinline{user/usys.pl}), creating the low-level trap 
+instructions for system call invocation.
+
+To represent threads within xv6's existing process model, we extended the 
+process control block structure in \lstinline{kernel/proc.h} with 
+thread-specific fields. The key additions include, flag \lstinline{is_thread} 
+to distinguish threads from processes, a \lstinline{thread_group} pointer to 
+the main process (thread group leader), a \lstinline{tid} (thread ID), and 
+linked list management pointers (\lstinline{thread_head} and 
+\lstinline{thread_next}) for maintaining the thread group hierarchy. These 
+extensions create a dual representation: the traditional process hierarchy for 
+parent-child relationships and a thread group hierarchy for threads within the 
+same address space. The thread group leader maintains a linked list of all 
+threads in its group, enabling efficient iteration for operations like address 
+space size propagation and resource cleanup.
+
+\section{Memory Sharing Architecture}
+
+The core challenge in implementing threads is the mechanism for sharing memory 
+between threads while maintaining necessary isolation. Unlike processes that 
+have completely independent address spaces, threads must share code, data, and 
+heap segments while maintaining private stacks. Our implementation achieves 
+this through a page table sharing mechanism implemented in the 
+\lstinline{uvmshare()} function in \lstinline{kernel/vm.c}. This function 
+iterates through the page table entries of the source page table and creates 
+identical mappings in the destination page table, with both page tables 
+referencing the same physical pages. This approach enables true sharing at the 
+hardware level, differing from copy-on-write techniques used in 
+\lstinline{fork()} implementations since threads genuinely share memory rather 
+than initially copying it.
+
+In addition to sharing the main process's user memory mappings, we implemented 
+a dedicated mechanism for propagating shared memory (SHM) attachments to new 
+threads through the \lstinline{uvmshare_shm()} helper. This ensures that all 
+shared memory segments attached to the parent process are also mapped into the 
+new thread's address space. The kernel maintains a per-process table of SHM 
+attachments, recording which shared memory segments are mapped and at which 
+virtual addresses. During thread creation, after duplicating the main process's 
+user memory mappings with \lstinline{uvmshare()}, the kernel calls 
+\lstinline{uvmshare_shm()} to iterate over the parent's SHM attachment table, 
+mapping the physical pages of each segment into the child's page table at the 
+same virtual addresses.
+
+Each thread requires a private stack for local variables, function call frames, 
+and thread-specific data. Our implementation allocates thread stacks at 
+progressively higher addresses in the virtual address space, placing each 
+thread's stack at contiguous virtual addresses above previous allocations. This 
+design simplifies memory management while providing isolation through separate 
+virtual pages. The stack is mapped into both the group leader's pagetable (to 
+maintain a consistent address space view) and the new thread's pagetable, with 
+the stack pointer initialized to the top of the allocated page following the 
+conventional downward-growing stack model used in RISC-V.
+
+\section{Thread Lifecycle Management}
+
+Thread creation follows a multi-stage workflow that transforms a traditional 
+process into a thread group member. The \lstinline{thread_create()} function in 
+\lstinline{kernel/proc.c} implements this workflow, beginning with process 
+allocation using the existing \lstinline{allocproc()} mechanism, followed by 
+thread identification and group relationship establishment. Memory setup 
+involves creating a page table with shared mappings and a private stack, then 
+propagating SHM mappings from parent to child. Context initialization sets up 
+the trapframe for thread startup with careful configuration: the argument is 
+placed in register a0 (following RISC-V calling convention), the stack pointer 
+is set to the top of the stack page, and the program counter is set to the 
+start function. Resource sharing involves duplicating file descriptors and 
+working directory through reference-counted duplication rather than creating 
+independent copies. Finally, the thread is marked as runnable and integrated 
+into the scheduler.
+
+Threads share most process resources through reference-counted duplication. The 
+\lstinline{fildup()} and \lstinline{idup()} functions increment reference 
+counts rather than creating independent copies, ensuring that resource cleanup 
+occurs only when the last reference is released. This approach follows the Unix 
+philosophy of resource management while extending it to thread semantics. When 
+a thread's stack allocation grows the address space, this change must be 
+propagated to all threads in the group to maintain address space consistency.
+
+The \lstinline{thread_join()} function provides blocking synchronization for 
+thread termination, following a pattern similar to xv6's \lstinline{wait()} 
+system call but specialized for threads. Unlike \lstinline{wait()} which 
+searches the entire process table, \lstinline{thread_join()} searches only 
+within the caller's thread group, providing security (threads cannot join 
+threads from other processes), efficiency (smaller search space), and logical 
+organization (aligning with thread group semantics). The implementation uses 
+xv6's \lstinline{sleep()/wakeup()} primitives for efficient waiting without 
+busy polling.
+
+Thread termination differs fundamentally from process termination due to shared 
+resources. The \lstinline{thread_exit()} function implements an optimized path 
+that avoids resource cleanup for shared resources like files and current 
+working directory. Unlike process exit which must close files and free memory, 
+thread exit only marks the thread as ZOMBIE, wakes any threads waiting in 
+\lstinline{thread_join()}, and invokes the scheduler to switch to another 
+thread. The expensive operations of closing file descriptors and performing 
+filesystem operations are deferred to the main process exit when the whole 
+process terminates, ensuring shared resources remain intact for other threads 
+in the group.
+
+\section{Synchronization Primitives}
+
+While kernel-level threads provide true parallelism, user-level synchronization 
+primitives are essential for coordinating thread execution. Our mutex 
+implementation in \lstinline{user/mutex.c} provides efficient locking without 
+kernel intervention for uncontended cases. The implementation uses GCC's 
+built-in atomic operations: \lstinline{__sync_lock_test_and_set()} for atomic 
+exchange, \lstinline{__sync_lock_release()} for atomic store with release 
+semantics, and \lstinline{__sync_synchronize()} for memory barriers. When lock 
+contention occurs, the implementation calls \lstinline{yield()} to voluntarily 
+relinquish the CPU, allowing other threads to run rather than busy-waiting. 
+This transforms the lock into a cooperative synchronization primitive that 
+avoids wasting CPU cycles while waiting for lock release.
+
+Memory barriers ensure proper ordering of memory operations around critical 
+sections. Acquire semantics at lock ensure subsequent reads/writes cannot be 
+reordered before the lock, while release semantics at unlock ensure previous 
+reads/writes cannot be reordered after the unlock. This guarantees that 
+modifications within critical sections are visible to other threads acquiring 
+the same mutex, implementing sequential consistency for data-race-free programs.
+
+\section{Testing and Validation}
+
+We developed a comprehensive testing framework (\lstinline{threadtest}) to 
+validate the threading implementation through multiple test cases. Basic 
+functionality tests create two threads that concurrently increment a shared 
+counter under mutex protection, validating fundamental thread creation, 
+synchronization, and join semantics. Thread operation timing measures the 
+performance overhead of thread lifecycle operations across 100 iterations. 
+Mutex correctness tests validate mutex serialization under varying contention 
+levels by spawning multiple threads that repeatedly acquire a mutex and 
+increment a shared counter. Mutex overhead measurement quantifies the raw cost 
+of mutex lock/unlock pairs by running one million iterations in a tight loop. 
+Parallel computation benchmarks evaluate parallel speedup and efficiency for 
+computational workloads by distributing counting operations across multiple 
+threads. Thread access to shared memory tests verify that threads can correctly 
+access and modify shared memory segments created by the parent process, 
+validating that the \lstinline{uvmshare_shm()} mechanism properly propagates 
+SHM mappings to new threads.
+
+The test results demonstrate correctness (all test cases pass with expected 
+results and no race conditions), performance (reasonable overhead making 
+threads practical for real workloads), scalability (near-linear speedup with 2 
+threads---1.85x speedup, 92.6\% efficiency---and effective scaling up to 5 
+threads---3.59x speedup, 71.9\% efficiency), SHM integration (threads 
+successfully access and modify shared memory segments without page faults), and 
+robustness (no resource leaks, crashes, or hangs under contention).
+
+\section{Real World}
+
+Production operating systems implement threading with substantially more 
+sophistication than our xv6 implementation. Rather than surveying all 
+differences, we examine three key areas that illustrate fundamental design 
+trade-offs: thread creation mechanisms, synchronization primitives, and 
+scheduler integration.
+
+\textbf{Thread Creation and Resource Sharing Control.} Our xv6 implementation 
+takes a simple approach: \lstinline{thread_create()} always shares the address 
+space, file descriptors, and working directory—threads are fundamentally 
+shared-everything entities. Linux takes a radically different approach through 
+the \lstinline{clone()} system call, which provides fine-grained control over 
+exactly what resources the new execution context shares with its parent. The 
+\lstinline{CLONE_VM} flag controls address space sharing, 
+\lstinline{CLONE_FILES} controls file descriptor table sharing, 
+\lstinline{CLONE_FS} controls filesystem information (current directory, 
+umask), \lstinline{CLONE_SIGHAND} controls signal handler sharing, and 
+\lstinline{CLONE_PARENT} controls the parent process relationship. This 
+flexibility allows the same system call to create traditional processes 
+(\lstinline{fork()} is implemented as \lstinline{clone()} with no sharing 
+flags), POSIX threads (\lstinline{pthread_create()} uses \lstinline{clone()} 
+with all sharing flags), or hybrid entities that share some resources but not 
+others. For example, a sandboxed worker might share the address space 
+(\lstinline{CLONE_VM}) for efficient communication but use a private file 
+descriptor table to prevent access to sensitive files. This granularity 
+reflects production systems' need to balance isolation and efficiency across 
+diverse use cases, while our fixed model optimizes for simplicity in an 
+educational context.
+
+\textbf{Futexes: Hybrid User-Kernel Synchronization.} Our mutex implementation 
+uses atomic operations for the lock itself but calls \lstinline{yield()} when 
+contention occurs, surrendering the CPU in hopes that another thread (possibly 
+the lock holder) runs next. This approach is simple but inefficient: yielding 
+doesn't guarantee the lock holder runs, potentially leading to many context 
+switches before the lock becomes available. Linux's futex (fast userspace 
+mutex) mechanism solves this through a hybrid design that keeps the common case 
+(uncontended locks) entirely in user space while providing efficient 
+kernel-assisted waiting for the contended case. An uncontended lock acquisition 
+is just an atomic compare-and-swap in user space—if the lock is free, the 
+thread acquires it without entering the kernel at all, achieving performance 
+comparable to pure spinlocks. When contention occurs, the thread calls the 
+\lstinline{futex()} system call with the \lstinline{FUTEX_WAIT} operation, 
+which atomically checks if the lock is still held and, if so, puts the calling 
+thread to sleep on a kernel hash table keyed by the futex's address. When the 
+lock holder releases the lock, it performs another atomic operation and, if 
+waiters exist, calls \lstinline{futex()} with \lstinline{FUTEX_WAKE} to wake 
+one or more waiting threads. This design achieves the best of both worlds: 
+user-space performance for uncontended locks (the overwhelming majority in 
+well-designed programs) and efficient waiting without busy-spinning or blind 
+yielding for contended locks. The kernel's hash table approach means the kernel 
+doesn't need to pre-allocate or track every possible futex—any aligned 32-bit 
+integer in user space can serve as a futex.
+
+\textbf{Scheduler Integration and Thread Grouping.} Our round-robin scheduler 
+treats threads identically to processes—each thread gets a time slice, and 
+the scheduler cycles through all runnable entities without considering 
+relationships between them. This simplicity has a critical flaw: a process can 
+monopolize CPU time by creating many threads. If process A creates 10 threads 
+and process B is single-threaded, A will receive 10/11 of total CPU time rather 
+than a fair 50/50 split. Linux's Completely Fair Scheduler (CFS) solves this 
+through hierarchical scheduling: threads are the fundamental schedulable 
+entities (tasks in kernel terminology), but they're grouped by process for 
+resource accounting. CFS maintains a red-black tree of tasks ordered by virtual 
+runtime (a measure of how much CPU time each has consumed, weighted by 
+priority), but when calculating fairness, it accounts for thread groups. A 
+10-thread process receives the same total CPU time as a single-threaded 
+process—the time is divided among the 10 threads, but the process doesn't 
+gain unfair advantage through thread creation. CFS also implements NUMA 
+awareness: when scheduling a thread, the kernel prefers CPUs close to the 
+memory nodes where the thread's data resides, minimizing cache coherence 
+traffic and memory access latency in multi-socket systems. Gang scheduling 
+policies can co-schedule related threads (like all threads from a parallel 
+computation) to improve cache locality and reduce synchronization overhead. 
+These sophisticated policies reflect production systems' need to provide 
+fairness, locality, and efficiency across diverse workloads—all absent from 
+our educational implementation where simplicity and understandability take 
+precedence.

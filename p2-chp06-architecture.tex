@@ -1,1 +1,418 @@
-\chapter{Architecture}
+% p2-chp06-architecture.tex
+\chapter{LLM Architecture}
+\label{chp:llama2-architecture}
+
+Large Language Models represent a fundamental shift in how we approach natural 
+language processing. Unlike traditional rule-based systems or even earlier 
+statistical approaches, modern LLMs learn patterns from massive text corpora 
+and generate human-like text through a probabilistic framework. Understanding 
+their architecture is essential for implementing inference systems, whether on 
+production servers or minimal operating systems like xv6.
+
+This chapter examines the transformer architecture that underlies modern LLMs 
+and the specific design choices made in Llama~2, the model we implement on xv6. 
+We focus on architectural concepts rather than implementation details---those 
+come in Chapter~\ref{chp:llama2-code}. Our goal is to build intuition about how 
+these models work, what computations they perform, and why they place 
+particular demands on systems software.
+
+The Llama~2 architecture, developed by Meta AI, exemplifies the current state 
+of the art in open language models. Its transformer-based design follows 
+established patterns while incorporating refinements like rotary positional 
+embeddings and SwiGLU activation functions. We examine each architectural 
+component in turn, explaining both the mathematical operations and their 
+practical implications for implementation.
+
+\section{The Transformer Architecture}
+
+At the heart of Llama~2 and nearly all modern LLMs lies the transformer 
+architecture. The transformer replaced earlier recurrent neural networks with a 
+fundamentally different approach: instead of processing text sequentially, it 
+processes all tokens simultaneously using an attention mechanism that learns 
+relationships between words regardless of their distance in the sequence.
+
+The key innovation is \textit{self-attention}, which allows each token to 
+attend to all other tokens in the sequence. Mathematically, attention computes 
+a weighted combination of values based on the similarity between queries and 
+keys. For input matrices $Q$ (queries), $K$ (keys), and $V$ (values), the 
+attention operation is:
+
+\[
+\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V
+\]
+
+The term $QK^T$ computes similarity scores between all pairs of tokens, 
+resulting in an $n \times n$ matrix for $n$ tokens. The scaling factor 
+$\frac{1}{\sqrt{d_k}}$, where $d_k$ is the dimension of the key vectors, 
+prevents the dot products from becoming too large. The softmax function 
+converts these scores into a probability distribution, and the final 
+multiplication with $V$ produces the output.
+
+This seemingly simple equation has profound implications. The $n^2$ complexity 
+means attention becomes expensive for long sequences. The matrix 
+multiplications dominate compute time. The softmax requires exponential 
+functions. The scaling requires square roots. Each of these operations will 
+manifest as specific system requirements when we implement inference.
+
+Modern transformers use \textit{multi-head attention}, splitting the model 
+dimension into multiple heads that attend to different aspects of the input. If 
+the model dimension is $d_{model}$ and we have $h$ heads, each head operates on 
+dimension $d_k = d_{model}/h$. The outputs from all heads are concatenated and 
+projected through a final linear layer. This allows the model to simultaneously 
+attend to different types of relationships---syntactic, semantic, 
+positional---in parallel.
+
+% [PLACEHOLDER: Diagram showing multi-head attention architecture with Q, K, V 
+projections, attention computation, and concatenation]
+
+\section{Llama 2 Architecture}
+
+While the transformer provides the foundational architecture, Llama~2 
+incorporates specific design choices that distinguish it from earlier models. 
+Understanding these choices helps explain both the model's capabilities and the 
+computational patterns we encounter during implementation.
+
+Llama~2, released by Meta AI in 2023, represents a family of open-source 
+language models ranging from 7 billion to 70 billion parameters. The 
+architecture builds on the GPT-style decoder-only transformer but incorporates 
+several modern refinements. Unlike encoder-decoder models used for translation, 
+decoder-only models focus on autoregressive text generation, predicting one 
+token at a time based on previous context.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.8\textwidth]{resources/llama-arch.png}
+\caption{Llama Architecture}
+\label{fig:llama-arch-img}
+\end{figure}
+
+\subsection{Layer Structure}
+
+A transformer model consists of a stack of identical layers, each containing 
+two main components: a multi-head attention block and a feed-forward network. 
+The architecture includes residual connections and normalization to stabilize 
+training and improve gradient flow.
+
+The structure of a single transformer layer in Llama~2 follows this pattern:
+
+\begin{enumerate}
+    \item Input passes through RMSNorm (root mean square normalization)
+    \item Multi-head self-attention with rotary positional embeddings
+    \item Residual connection adds the original input to the attention output
+    \item RMSNorm on the combined result
+    \item Feed-forward network with SwiGLU activation
+    \item Another residual connection
+\end{enumerate}
+
+This is repeated for $L$ layers, where $L$ varies by model size (typically 
+12-80 layers for modern LLMs). Each layer transforms the token representations, 
+progressively building more abstract and contextual understanding.
+
+Llama~2 incorporates three key components in this structure: RMSNorm for 
+normalization, SwiGLU for activation functions, and RoPE for positional 
+encoding. Each addresses specific limitations of earlier approaches while 
+maintaining computational efficiency.
+
+\subsection{SwiGLU Activation}
+
+The feed-forward network (FFN) applies pointwise transformations to each token 
+independently. In standard transformers, this is simply two linear projections 
+with a non-linearity between them. Llama~2 uses a more sophisticated variant 
+called SwiGLU:
+
+\[
+\text{FFN}(x) = (\text{SiLU}(xW_1) \odot xW_3)W_2
+\]
+
+where SiLU (Sigmoid Linear Unit), also known as the Swish activation function, 
+is defined as:
+
+\[
+\text{SiLU}(x) = x \cdot \sigma(x) = \frac{x}{1 + e^{-x}}
+\]
+
+The $\odot$ symbol denotes element-wise multiplication, and $W_1$, $W_2$, $W_3$ 
+are weight matrices. This gating mechanism allows the network to control 
+information flow more effectively than a simple ReLU activation. The sigmoid 
+component introduces an exponential function requirement---a recurring theme in 
+transformer operations.
+
+\subsection{RMSNorm}
+
+Normalization is critical for training stability in deep neural networks. While 
+earlier transformers used LayerNorm, Llama~2 adopts RMSNorm (Root Mean Square 
+Normalization), a simpler and more efficient alternative.
+
+RMSNorm computes the root mean square of the input and scales by its inverse:
+
+\[
+\text{RMSNorm}(x) = \frac{x}{\text{RMS}(x)} \cdot \gamma
+\]
+
+where
+
+\[
+\text{RMS}(x) = \sqrt{\frac{1}{n}\sum_{i=1}^{n} x_i^2}
+\]
+
+and $\gamma$ is a learned scaling parameter. Compared to LayerNorm, which 
+normalizes by both mean and variance, RMSNorm omits the mean centering step. 
+This reduces computational cost while empirically maintaining similar 
+performance. The operation requires computing a sum of squares, taking a square 
+root, and performing element-wise division. It appears at least twice in every 
+transformer layer, making it a frequent operation during inference.
+
+\subsection{Rotary Positional Embeddings (RoPE)}
+
+Transformers process all tokens in parallel, which is efficient but removes any 
+notion of token order. Positional encodings restore this information by adding 
+position-dependent signals to the input embeddings.
+
+Early transformers used fixed sinusoidal encodings, adding $\sin$ and $\cos$ 
+functions of different frequencies to the embeddings. Llama~2 uses a more 
+recent technique called Rotary Positional Embeddings (RoPE), which applies 
+position-dependent rotations directly to the query and key vectors in the 
+attention mechanism.
+
+RoPE works by rotating the vector representation of each token based on its 
+position. For a token at position $m$ with embedding dimension $d$, the 
+rotation is applied in 2D subspaces:
+
+\[
+\begin{pmatrix} q_{2i}' \\ q_{2i+1}' \end{pmatrix} = \begin{pmatrix} 
+\cos(m\theta_i) & -\sin(m\theta_i) \\ \sin(m\theta_i) & \cos(m\theta_i) 
+\end{pmatrix} \begin{pmatrix} q_{2i} \\ q_{2i+1} \end{pmatrix}
+\]
+
+where $\theta_i = 10000^{-2i/d}$ determines the rotation frequency for each 
+dimension pair. This rotation is applied to both queries and keys before 
+computing attention scores.
+
+The elegance of RoPE is that relative positional information naturally emerges 
+from the dot product of rotated query and key vectors. Tokens close together 
+have similar rotation angles, resulting in higher attention scores. This 
+encoding works well for long sequences and generalizes to lengths beyond those 
+seen during training. The implementation involves trigonometric functions 
+($\sin$ and $\cos$) evaluated many times per inference step---once for each 
+position in each attention head.
+
+\subsection{Softmax and Numerical Stability}
+
+Softmax appears repeatedly in transformers, most prominently in the attention 
+mechanism where it converts similarity scores into probability distributions. 
+Despite its conceptual simplicity, softmax involves careful numerical 
+considerations.
+
+The standard softmax function is:
+
+\[
+\text{softmax}(x_i) = \frac{e^{x_i}}{\sum_{j=1}^{n} e^{x_j}}
+\]
+
+A naive implementation can suffer from numerical overflow when $x_i$ is large, 
+since $e^{x_i}$ grows exponentially. The numerically stable version subtracts 
+the maximum value before exponentiating:
+
+\[
+\text{softmax}(x_i) = \frac{e^{x_i - \max(x)}}{\sum_{j=1}^{n} e^{x_j - \max(x)}}
+\]
+
+This transformation doesn't change the result (since the $e^{-\max(x)}$ factors 
+cancel) but keeps the exponentials in a safe range.
+
+Implementing softmax requires finding the maximum element, computing 
+exponentials for each element, summing those exponentials, and dividing. In 
+attention, this happens for every query position across all heads in all 
+layers, making it one of the most frequently executed operations.
+
+\subsection{Tokenization and Embeddings}
+
+Before processing begins, text must be converted into numerical 
+representations. This involves two steps: tokenization and embedding.
+
+Tokenization splits text into discrete units called tokens. Llama~2 uses 
+Byte-Pair Encoding (BPE), a subword tokenization algorithm that balances 
+vocabulary size with coverage. Common words get their own tokens, while rare 
+words are split into subword units. The vocabulary typically contains 32,000 to 
+50,000 tokens.
+
+Each token is mapped to a dense vector representation through an embedding 
+table---a learned matrix where each row corresponds to one token's embedding. 
+For a vocabulary of size $V$ and embedding dimension $d$, this is a $V \times 
+d$ matrix. Looking up token $t$ simply retrieves row $t$ from this matrix.
+
+At the output end, the model reverses this process. After processing through 
+all transformer layers, the final hidden states are projected back to 
+vocabulary space using a linear layer (often sharing weights with the input 
+embedding). This produces logits---unnormalized scores for each token in the 
+vocabulary. Softmax converts these to probabilities, and we sample or select 
+the next token based on these probabilities.
+
+\subsection{Model Scaling}
+
+Llama~2 comes in several sizes, trading off capability and computational cost. 
+The key scaling dimensions are:
+
+\begin{itemize}
+    \item \textbf{Number of layers ($L$):} Deeper models can learn more complex 
+representations. Typical values range from 12 to 80 layers.
+    
+    \item \textbf{Model dimension ($d_{model}$):} The size of hidden states and 
+embeddings. Common values are 512, 768, 1024, or higher for large models.
+    
+    \item \textbf{Number of attention heads ($h$):} More heads allow attending 
+to more diverse patterns. Typical values are 8, 12, 16, or 32.
+    
+    \item \textbf{Feed-forward dimension ($d_{ff}$):} Usually set to $4 \times 
+d_{model}$ or slightly larger.
+\end{itemize}
+
+The total parameter count scales roughly as $12 \times L \times d_{model}^2$ 
+(accounting for attention, feed-forward, and embedding parameters). A model 
+with 32 layers and $d_{model} = 4096$ has approximately 7 billion parameters. 
+Each parameter is typically a 32-bit or 16-bit floating-point number, directly 
+determining memory requirements.
+
+For our xv6 implementation, we use much smaller models: the ``stories'' models 
+with 15M, 42M, and 110M parameters. These are tiny by modern standards but 
+sufficient to demonstrate the architecture and generate simple text. They have 
+fewer layers (6-12), smaller dimensions (288-768), and restricted vocabularies, 
+but implement the same architectural components as their larger siblings.
+
+\section{Computational Characteristics and Bottlenecks}
+
+Understanding the computational and memory profile of transformer inference 
+reveals why these models place particular demands on systems software and where 
+performance bottlenecks emerge.
+
+\subsection{The Inference Forward Pass}
+
+During inference, the model generates text autoregressively: it predicts one 
+token at a time, appending each prediction to the input and repeating. The core 
+computation is the forward pass through the network.
+
+Given an input sequence of tokens, the forward pass proceeds as follows:
+
+\begin{enumerate}
+    \item Convert tokens to embeddings via the embedding table lookup
+    \item For each transformer layer:
+    \begin{itemize}
+        \item Apply RMSNorm to the input
+        \item Compute queries, keys, and values via linear projections
+        \item Apply rotary positional embeddings to queries and keys
+        \item Compute multi-head attention and combine heads
+        \item Add residual connection
+        \item Apply RMSNorm
+        \item Apply feed-forward network with SwiGLU
+        \item Add residual connection
+    \end{itemize}
+    \item Apply final RMSNorm to the output of the last layer
+    \item Project to vocabulary size via the output linear layer
+    \item Apply softmax to get probability distribution
+    \item Sample or select the next token
+\end{enumerate}
+
+This process repeats for each generated token. Importantly, we can cache the 
+keys and values from previous tokens to avoid recomputing them, a technique 
+called KV caching. This reduces computation but increases memory usage.
+
+Each step in this forward pass corresponds to specific mathematical operations: 
+matrix multiplications dominate, along with element-wise operations, reductions 
+(sum, max), and transcendental functions (exp, sqrt, sin, cos).
+
+\subsection{Memory-Bound Computation}
+
+Inference is memory-bound rather than compute-bound on most hardware. Weight 
+matrices are large and accessed sequentially as we process each layer. Since 
+weights are reused across tokens, they exhibit some temporal locality, but 
+models larger than cache sizes still suffer frequent cache misses. Activation 
+tensors (intermediate results) are smaller and exhibit better locality within a 
+layer.
+
+The memory access pattern follows a predictable sequence: for each token 
+generated, the model loads all layer weights sequentially, performs 
+computations, and proceeds to the next layer. Since weights are read-only 
+during inference and typically larger than cache, this creates a streaming 
+access pattern with little temporal locality. Each weight is used once per 
+token then not needed again until the next token.
+
+For the small models we use on xv6, cache behavior is critical. Even a 110M 
+parameter model with 32-bit floats requires 440MB for weights alone---far 
+exceeding typical CPU caches. This means most weight accesses miss in cache, 
+making memory bandwidth the primary bottleneck rather than floating-point 
+computation speed.
+
+\subsection{Floating-Point Intensity and Mathematical Operations}
+
+Nearly every operation involves floating-point arithmetic. Matrix 
+multiplications, the dominant operation, perform billions of floating-point 
+operations per forward pass. Element-wise operations add billions more. Any 
+system running transformer inference needs robust floating-point support with 
+proper handling of denormals, infinities, and NaN values.
+
+The architecture requires several transcendental functions: exponential ($e^x$) 
+for softmax and sigmoid, square root ($\sqrt{x}$) for normalization and 
+attention scaling, and trigonometric functions ($\sin$, $\cos$) for rotary 
+embeddings. These functions appear in tight loops and are called millions of 
+times during inference, so both accuracy and performance matter.
+
+Matrix multiplication deserves special attention. The operation $C = AB$ where 
+$A$ is $m \times k$ and $B$ is $k \times n$ involves $2mnk$ floating-point 
+operations. In attention layers, we compute $QK^T$ (complexity $O(n^2d)$) and 
+multiply by $V$ (another $O(n^2d)$), where $n$ is sequence length and $d$ is 
+dimension. Feed-forward layers multiply by even larger weight matrices.
+
+\subsection{Parallelism Opportunities}
+
+Multiple forms of parallelism exist in transformer inference. Tokens can be 
+processed in parallel (batch parallelism). Attention heads are independent and 
+can be computed in parallel (head parallelism). Feed-forward networks apply the 
+same operations to each token independently (token-level parallelism). Matrix 
+multiplications have internal parallelism through loop tiling and 
+vectorization. Exploiting these opportunities requires threading or multi-core 
+support, which we explore in Part~III of this book.
+
+\section{Real World}
+
+The Llama~2 architecture we implement on xv6 is conceptually identical to 
+production LLMs, but real-world systems include numerous optimizations we omit 
+for simplicity. Understanding these differences illuminates both the elegance 
+of the core architecture and the engineering required to deploy it at scale.
+
+Production systems use \textbf{quantization} to reduce memory and computation. 
+Instead of 32-bit floating-point, they might use 16-bit, 8-bit, or even 4-bit 
+integers for weights, with careful calibration to maintain accuracy. This can 
+reduce model size by 4-8x.
+
+They employ \textbf{kernel fusion}, combining multiple operations into single 
+optimized kernels to reduce memory traffic. For example, fusing RMSNorm with 
+the subsequent linear projection eliminates intermediate writes.
+
+They use \textbf{batched inference}, processing multiple requests 
+simultaneously to amortize weight loading costs and increase arithmetic 
+intensity. This is critical for serving systems handling many concurrent users.
+
+They leverage \textbf{specialized hardware}, particularly GPUs with thousands 
+of cores and high memory bandwidth. Some systems use custom accelerators like 
+TPUs optimized specifically for matrix operations.
+
+They implement \textbf{KV caching} to avoid recomputing keys and values for 
+previous tokens, trading memory for speed in multi-token generation.
+
+Our xv6 implementation uses none of these optimizations. We use full 32-bit 
+floating-point, process one token at a time, run on a single CPU core, and 
+recompute everything for each token. This makes our system slower and less 
+efficient but much simpler to understand and implement. The architectural 
+fundamentals remain the same---the optimizations are layers on top of the core 
+transformer computation we implement. Production systems also deploy 
+sophisticated serving infrastructure with request batching, model sharding 
+across multiple GPUs, and dynamic resource allocation.
+
+The gap between our minimal implementation and production systems highlights an 
+important principle: the same mathematical operations underlie both, but 
+engineering for scale requires layers of optimization. Our xv6 version proves 
+that the core algorithm can run with minimal system support---floating-point 
+arithmetic, basic memory management, file I/O. Production systems build on this 
+foundation with hardware acceleration, numerical optimizations, and distributed 
+systems techniques. Understanding the simple version makes the optimizations 
+meaningful; the optimizations make the simple version practical.

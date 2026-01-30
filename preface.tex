@@ -1,12 +1,79 @@
 \chapter*{Preface}
 
 This book chronicles the journey of integrating a minimal Large Language 
-Model (LLM) inference runtime, based on the `llama2.c` implementation, 
+Model (LLM) inference runtime, based on the \texttt{llama2.c} implementation, 
 into the xv6-riscv teaching operating system. What started as a course 
 project evolved into a deep dive into systems programming, operating system
 internals, and the challenges of running modern AI workloads on a minimal OS.
 
-The book is structured to mirror the project's chronological progression, 
-from initial explorations of xv6's limitations to the final implementation
-of a parallelized LLM inference engine. We hope this text serves as a useful
-technical reference and a candid account of the learning process.
+Running a language model---even a small one---on a teaching operating system 
+like xv6 presents unique challenges. xv6 was designed for simplicity and 
+pedagogical clarity, not for the computational demands of modern machine 
+learning. Yet this constraint forces us to confront fundamental questions 
+about operating systems, resource management, and the gap between academic 
+systems and production infrastructure.
+
+Throughout this book, we connect our simplified implementations to their 
+real-world counterparts, explaining how production systems handle similar 
+challenges and where we've made pragmatic simplifications for the xv6 
+environment. Our goal is not just to document what we built, but to explore 
+the \textit{why} behind each design decision.
+
+The book is organized into three parts, each addressing a distinct phase 
+of the integration process.
+
+Part~I establishes the foundation by exploring xv6 and identifying 
+the fundamental capabilities required for LLM inference. Chapter~1 introduces 
+xv6-riscv and its design philosophy, setting the stage for our modifications. 
+We then systematically address the missing pieces: floating-point unit (FPU) 
+support in Chapter~2, essential standard library functions in Chapter~3, 
+string handling routines in Chapter~4, and mathematical operations in 
+Chapter~5. These may seem obvious---of course an LLM needs floating-point 
+arithmetic and basic math functions---but xv6 provides none of this out 
+of the box. Building these components from scratch reveals both the elegance 
+and limitations of minimal systems.
+
+Part~II turns to the LLM itself. Chapter~6 
+examines the transformer architecture and the specific design of Llama~2, 
+adapting these concepts for our constrained environment. Chapter~7 provides 
+a thorough examination of the inference code, walking through the 
+computational pipeline from token input to output generation.
+
+The real challenges emerge in Chapters~8 through~10. Modern language models 
+have large weight matrices that don't fit in memory, requiring careful 
+management. Chapter~8 explores these core challenges---weights, memory 
+constraints, and persistence---and introduces the network stack as part of 
+our solution strategy. Chapter~9 develops a client-server model for fetching 
+weights on demand, allowing us to work around xv6's memory limitations. 
+Chapter~10 tackles persistence, ensuring weights can be cached across runs 
+within a session. Finally, Chapter~11 brings everything together, integrating 
+all components and establishing baseline results that validate our approach.
+
+Part~III focuses on performance optimization. Chapter~12 establishes 
+a threading system for xv6, providing the foundation for concurrent execution. 
+Chapter~13 applies this to parallelize LLM inference, distributing computation 
+across multiple threads. We evaluate the performance gains and analyze the 
+results. Chapter~14 concludes with a brief exploration of scheduling 
+considerations, followed by final results and reflections in the conclusion.
+
+Throughout this book, we make numerous simplifications compared to production 
+LLM systems. Real-world inference engines use sophisticated optimizations: 
+quantization, kernel fusion, batched inference, and GPU acceleration, among 
+others. Our implementation prioritizes clarity and feasibility within xv6's 
+constraints. Where we simplify, we explain the tradeoffs and point to how 
+production systems handle the same challenges differently.
+
+This book is both a technical reference and a candid account of the learning 
+process. We document not just what worked, but what didn't, and why. We hope 
+it serves students and practitioners interested in systems programming, 
+operating systems, or the intersection of systems and machine learning.
+
+\begin{lstlisting}[breaklines=true]
+$ llama -x 5 -t 0.0 -s 123 -n 100 -i "Once upon a time"
+PASS  Cached data found (segment: llm_weights, ID: 0). Ready for use.
+PASS  Cached data found (segment: llm_tokenizer, ID: 1). Ready for use.
+Once upon a time, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun! She thought it was so pretty.
+Lily wanted to play with the ball, but it was too high up in the sky. She tried to jump and reach it, but she couldn't. Then, she had an idea. She would use a stick to knock the
+
+achieved tok/s: 16.513761
+\end{lstlisting}

@@ -1,1 +1,413 @@
+% p1-chp01-xv6.tex
 \chapter{xv6: The Teaching Operating System}
+\label{chp:xv6-architecture}
+
+The xv6 operating system represents a modern reimplementation of Unix Version 
+6, designed explicitly for educational purposes. Created by MIT researchers for 
+teaching operating systems concepts, xv6 preserves the elegant simplicity and 
+conceptual clarity of early Unix systems while running on contemporary RISC-V 
+hardware. This chapter provides a comprehensive examination of xv6's 
+architecture, highlighting the design decisions and implementation patterns 
+that make it both an effective teaching tool and a surprisingly capable 
+platform for extending with modern computational workloads like Large Language 
+Models.
+
+At its core, xv6 embodies the Unix philosophy of building complex systems from 
+simple, composable components. The entire kernel comprises approximately 10,000 
+lines of C and assembly code---small enough for a student to comprehend in a 
+semester yet complete enough to demonstrate fundamental operating system 
+concepts: process management, virtual memory, file systems, and device drivers. 
+This minimalist design creates both constraints and opportunities when 
+extending xv6 to support computationally intensive applications. Understanding 
+xv6's architecture is therefore essential not only for appreciating its 
+pedagogical value but also for recognizing how it can evolve to meet new 
+computational demands.
+
+Our journey begins with xv6's process model, proceeds through its memory 
+management system, examines its file organization, and concludes with its 
+approach to hardware interaction. Throughout this exploration, we'll identify 
+the architectural features and constraints of xv6 as our base system. This 
+foundational understanding sets the stage for subsequent chapters that detail 
+extensions to support LLM inference in this environment.
+
+\section{Process Model and Scheduling}
+xv6 organizes computation around the process abstraction---an isolated 
+execution environment with its own memory space, file descriptors, and 
+execution state. Each process in xv6 is represented by a \texttt{struct proc} 
+containing its complete context: saved registers, memory page table, open 
+files, current working directory, and process state (RUNNING, SLEEPING, 
+RUNNABLE, etc.). This straightforward representation makes process management 
+transparent and understandable.
+
+The process lifecycle follows classic Unix patterns:
+\begin{itemize}
+    \item \textbf{Creation:} Through the \texttt{fork()} system call, which 
+creates an exact copy of the calling process
+    \item \textbf{Execution:} Via \texttt{exec()}, which replaces the process's 
+memory with a new program from the filesystem
+    \item \textbf{Termination:} Through \texttt{exit()}, which frees resources 
+and notifies the parent process
+    \item \textbf{Synchronization:} Using \texttt{wait()} for parent processes 
+to collect exit status from children
+\end{itemize}
+
+What makes xv6's process model particularly educational is its simplicity. 
+Unlike modern operating systems with complex thread models, synchronization 
+primitives, and sophisticated scheduling policies, xv6 implements a basic 
+round-robin scheduler that cycles through runnable processes, giving each a 
+fixed time slice. This simplicity reveals the essence of multitasking without 
+obscuring it with optimizations found in production systems.
+
+The scheduler, implemented in \texttt{proc.c}, maintains a linked list of 
+processes and uses a simple algorithm:
+
+\begin{lstlisting}[language=C]
+// Implementation of Scheduler
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+  
+  c->proc = 0;
+  for(;;){
+    intr_on();
+    for(p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+      if(p->state == RUNNABLE){
+        // Switch to chosen process
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+        c->proc = 0;
+      }
+      release(&p->lock);
+    }
+  }
+}
+\end{lstlisting}
+
+This scheduler demonstrates context switching---saving the current CPU state 
+and restoring another process's state---without the complexity of priority 
+queues, multi-core considerations, or real-time constraints. The simplicity of 
+this approach makes it ideal for understanding scheduling fundamentals, though 
+it presents interesting challenges when considering computationally intensive 
+workloads like LLM inference.
+
+Process isolation in xv6 is achieved through separate page tables, preventing 
+one process from accessing another's memory. This isolation is crucial for 
+security and stability, ensuring that bugs in one process cannot corrupt or 
+crash another. Each process runs in its own protected address space, making xv6 
+robust despite its simplicity.
+
+The process model also defines how xv6 handles system calls. When a user 
+process executes a \texttt{ecall} instruction (RISC-V's system call 
+instruction), the hardware transfers control to a kernel trap handler, which 
+saves the process's registers, examines the system call number, dispatches to 
+the appropriate handler, and eventually returns to user space. This mechanism 
+provides the foundation for extending xv6 with new functionality through 
+additional system calls and trap handling modifications.
+
+\section{Memory Management and Virtual Address Space}
+xv6 implements a straightforward virtual memory system that provides each 
+process with the illusion of a large, contiguous address space while 
+efficiently utilizing physical memory. The design follows classical textbook 
+approaches, making it an ideal vehicle for teaching virtual memory concepts.
+
+Each process's address space is divided into several regions:
+\begin{itemize}
+    \item \textbf{Text segment:} Read-only executable code starting at 0x0
+    \item \textbf{Data segment:} Read-write data (global variables) following 
+text
+    \item \textbf{Heap:} Dynamically allocated memory that grows upward
+    \item \textbf{Stack:} Automatic variables that grows downward from a high 
+address
+    \item \textbf{Trampoline page:} Shared kernel code for entering/exiting the 
+kernel
+    \item \textbf{Trapframe page:} Kernel-owned page for saving user registers 
+during traps
+\end{itemize}
+
+This layout is established when a program is loaded via \texttt{exec()} and 
+remains fixed during execution. The xv6 kernel itself resides in high physical 
+memory (above 0x80000000) and is mapped into every process's address space for 
+efficient system call handling, though with permissions that prevent user 
+programs from accessing kernel memory.
+
+The memory management implementation centers on the RISC-V page table hardware. 
+xv6 uses three-level page tables (following the RISC-V Sv39 specification) to 
+translate 39-bit virtual addresses to 56-bit physical addresses. Each page 
+table entry contains permission bits (Read, Write, Execute, User) and a 
+physical page number. The page table walk---converting virtual addresses to 
+physical addresses---is performed by hardware, but xv6 provides software 
+routines for manipulating page tables.
+
+Key memory management functions include:
+\begin{itemize}
+    \item \texttt{walk()}: Software page table walk for kernel use
+    \item \texttt{mappages()}: Map a range of virtual addresses to physical 
+pages
+    \item \texttt{uvmalloc()}: Allocate physical memory and map it into user 
+space
+    \item \texttt{uvmfree()}: Free user memory and page table entries
+    \item \texttt{copyout()}/\texttt{copyin()}: Copy data between user and 
+kernel space
+\end{itemize}
+
+The fixed address space layout means that any large data structures must fit 
+within the heap region, which grows upward from the end of data toward the 
+stack. The default heap implementation uses a simple free list allocator 
+(\texttt{kalloc()} in kernel, \texttt{malloc()} in user space) that can 
+fragment over time, potentially failing to allocate large contiguous regions. 
+This presents challenges when dealing with large memory allocations such as 
+multi-megabyte model weights.
+
+The \texttt{copyin()}/\texttt{copyout()} functions provide safe mechanisms for 
+transferring data across the user-kernel boundary, validating addresses against 
+the process's page table to prevent security violations. This enables 
+applications to communicate data between user space and kernel space safely.
+
+\section{File System Organization}
+xv6 implements a classic Unix file system with inodes, directories, and a 
+block-based layout. The design prioritizes clarity over performance or 
+features, making it an excellent case study for file system concepts. 
+Understanding this organization was essential for our persistence layer, which 
+needed to store configuration files and conversation history within xv6's 
+constrained storage.
+
+The file system comprises several key components:
+\begin{itemize}
+    \item \textbf{Disk layout:} Boot sector, superblock, inode blocks, bitmap 
+blocks, data blocks
+    \item \textbf{Inodes:} Metadata structures containing file size, type, and 
+block pointers
+    \item \textbf{Directory entries:} Simple name-to-inode mappings
+    \item \textbf{Path resolution:} Translating pathnames like 
+\texttt{"/etc/llm.conf"} to inodes
+    \item \textbf{Buffer cache:} Caching disk blocks in memory to reduce disk 
+access
+\end{itemize}
+
+The on-disk structure begins with a superblock describing the file system 
+geometry: total blocks, inode count, bitmap location. Following this are inode 
+blocks (each inode is 64 bytes), then a bitmap tracking free data blocks, and 
+finally the data blocks themselves. This simple layout makes disk space 
+management understandable.
+
+Inodes are the central abstraction, represented by \texttt{struct dinode} on 
+disk and \texttt{struct inode} in memory. Each inode contains:
+
+\begin{lstlisting}[language=C]
+struct dinode {
+  short type;           // File type (directory, file, device)
+  short major;          // Major device number (for device files)
+  short minor;          // Minor device number
+  short nlink;          // Number of links to this inode
+  uint size;            // Size of file in bytes
+  uint addrs[NDIRECT+1]; // Data block addresses
+};
+\end{lstlisting}
+
+The block addressing uses a simple scheme: the first \texttt{NDIRECT} (12) 
+blocks are direct pointers, while the last entry points to an indirect block 
+containing 256 more pointers. This supports files up to $(12 + 256) \times 1024 
+= 268$KB---sufficient for xv6's educational purposes but a constraint when 
+dealing with larger files such as multi-megabyte model weights.
+
+The file system interface follows Unix conventions with file descriptors as 
+indices into a per-process open file table. System calls like \texttt{open()}, 
+\texttt{read()}, \texttt{write()}, \texttt{close()}, and \texttt{lseek()} 
+provide the expected functionality. The \texttt{lseek()} system call allows 
+positioning within files, enabling applications to read from arbitrary 
+offsets---useful for loading data from specific file locations.
+
+Buffer cache management in xv6 uses a simple LRU (Least Recently Used) 
+algorithm with a fixed number of buffers (\texttt{NBUF}, typically 30). While 
+this small cache would be inadequate for production systems, it suffices for 
+xv6's workload and clearly illustrates caching principles. The cache is most 
+effective for workloads with temporal locality, though sequential read patterns 
+may bypass much of its benefit.
+
+\section{Device Drivers and Hardware Interaction}
+xv6 interacts with hardware through a minimal set of device drivers that 
+demonstrate the principles of device I/O without excessive complexity. The 
+design follows the Unix philosophy of treating devices as special files, 
+accessible through the same \texttt{read()}/\texttt{write()} interface as 
+regular files.
+
+Key devices in xv6 include:
+\begin{itemize}
+    \item \textbf{Console:} For text input/output, combining UART and keyboard
+    \item \textbf{Disk:} For persistent storage, using virtio or IDE emulation
+    \item \textbf{Timer:} For preemptive scheduling and timekeeping
+\end{itemize}
+
+Each device driver typically consists of:
+\begin{enumerate}
+    \item Initialization code that configures the hardware
+    \item Interrupt handlers that respond to device events
+    \item Device-specific functions for reading/writing data
+    \item Concurrency control using spinlocks or sleep/wakeup
+\end{enumerate}
+
+The console driver exemplifies xv6's approach. It maintains input and output 
+buffers, handles backspace and special keys, and provides simple line editing. 
+When a user types a character, the keyboard hardware generates an interrupt, 
+the kernel's trap handler dispatches to \texttt{kbdintr()}, which reads the 
+scan code, translates it to a character, and places it in the input buffer. A 
+user process reading from the console will sleep if the buffer is empty, waking 
+when a character becomes available.
+
+xv6's base system does not include network support, though its device driver 
+model provides patterns that can be extended to support additional hardware. 
+The RISC-V machine includes a memory-mapped timer (the CLINT) that generates 
+periodic interrupts, which xv6 uses for preemptive scheduling---forcing context 
+switches even if a process doesn't voluntarily yield. The timer system provides 
+basic timekeeping through the \texttt{mtime} register.
+
+Device discovery and initialization follow a simple pattern in xv6. During 
+boot, the kernel probes for devices by reading known memory addresses or PCI 
+configuration space. When running under QEMU emulation, various devices can be 
+configured to appear as PCI devices with specific vendor and device IDs, which 
+the kernel can detect and potentially support through appropriate drivers.
+
+\section{System Call Interface and User-Kernel Boundary}
+The system call interface defines how user programs request services from the 
+kernel. xv6 implements approximately 20 system calls, covering basic operations 
+like process control, file I/O, and pipe creation. This minimal interface 
+exemplifies the Unix design principle of providing mechanism, not policy.
+
+System call invocation follows the RISC-V ABI:
+\begin{enumerate}
+    \item User code places system call number in register \texttt{a7} and 
+arguments in \texttt{a0-a5}
+    \item User executes \texttt{ecall} instruction, trapping into kernel mode
+    \item Kernel's \texttt{usertrap()} handler saves user registers
+    \item \texttt{syscall()} dispatches based on the number in \texttt{a7}
+    \item System call implementation executes in kernel context
+    \item Return value placed in \texttt{a0}, user registers restored, control 
+returns via \texttt{sret}
+\end{enumerate}
+
+This machinery is mostly architecture-specific code in 
+\texttt{kernel/trampoline.S} and \texttt{trap.c}. What makes xv6 educational is 
+that all this complexity is exposed rather than hidden---students can trace 
+exactly how a \texttt{read()} system call transitions from user space to kernel 
+and back.
+
+Adding new system calls to xv6 follows established patterns. Each new system 
+call requires:
+\begin{enumerate}
+    \item An entry in \texttt{kernel/syscall.c}'s system call table
+    \item A prototype in \texttt{user/user.h} for user-space linking
+    \item An implementation in \texttt{kernel/sysfile.c} or 
+\texttt{kernel/sysproc.c}
+    \item Argument fetching using \texttt{argint()}, \texttt{argaddr()}, and 
+\texttt{argstr()} helpers
+\end{enumerate}
+
+System call implementations must include proper safety checks to validate 
+arguments, buffer addresses, and resource access. These checks prevent buggy or 
+malicious user programs from crashing the kernel---a crucial consideration when 
+extending system functionality.
+
+User-kernel data transfer uses \texttt{copyin()} and \texttt{copyout()}, which 
+walk the user process's page table to safely access user memory. These 
+functions validate that the entire requested range is mapped and has 
+appropriate permissions, preventing scenarios where a user program passes a 
+partially valid buffer that could cause page faults in kernel mode.
+
+\section{Real World}
+While xv6 provides an elegant, minimalist foundation for understanding 
+operating system principles, modern production operating systems like Linux, 
+Windows, macOS, and FreeBSD have evolved far beyond this simplicity to address 
+the demands of contemporary computing. Understanding these real-world systems 
+provides crucial context for our work---highlighting both what xv6 lacks and 
+why those advanced features exist.
+
+\textbf{Scheduling and Multithreading.} Production operating systems employ 
+sophisticated scheduling algorithms that far exceed xv6's simple round-robin 
+approach. Linux's Completely Fair Scheduler (CFS) uses red-black trees to 
+maintain fairness while supporting priority levels, real-time constraints, and 
+CPU affinity. Modern schedulers also handle symmetric multiprocessing (SMP) 
+with per-CPU run queues, load balancing across cores, and NUMA-aware 
+allocation. Furthermore, production systems support lightweight threads within 
+processes, allowing shared memory spaces with independent execution 
+contexts---a feature absent from xv6's process-only model. For machine learning 
+workloads, these threading capabilities enable parallelization of matrix 
+operations and model inference across multiple cores, dramatically improving 
+performance.
+
+\textbf{Memory Management Sophistication.} Real-world operating systems 
+implement advanced memory management far beyond xv6's basic paging. Demand 
+paging allows processes to start with minimal physical memory, loading pages 
+only when accessed. Copy-on-write (COW) optimizes \texttt{fork()} by sharing 
+memory pages between parent and child until modification occurs. Transparent 
+huge pages reduce TLB pressure for large allocations. Memory-mapped files 
+(\texttt{mmap()}) unify file I/O and memory access, enabling efficient handling 
+of large datasets. NUMA systems provide memory locality awareness, placing 
+allocations near the accessing CPU. For our LLM implementation, these features 
+would enable more efficient weight loading, shared memory between processes, 
+and better utilization of limited physical RAM through sophisticated swapping 
+and caching strategies.
+
+\textbf{File Systems and Storage.} Modern file systems like ext4, XFS, Btrfs, 
+and APFS provide features unimaginable in xv6: journaling for crash 
+consistency, snapshots and versioning, compression, encryption, extents for 
+efficient large file handling, and massive scalability (supporting 
+exabyte-scale storage and files beyond petabytes). These systems employ 
+sophisticated caching hierarchies, read-ahead mechanisms, and write-back 
+strategies to optimize I/O performance. Storage stacks also handle complex 
+device topologies---RAID arrays, SSDs with wear leveling, network-attached 
+storage, and cloud block devices. The 268KB file size limit in xv6 stands in 
+stark contrast to modern systems that routinely handle multi-gigabyte video 
+files and machine learning datasets.
+
+\textbf{Networking and IPC.} Production operating systems include comprehensive 
+networking stacks supporting TCP/IP, IPv6, various link-layer protocols, 
+hardware offloading, and sophisticated socket APIs. The Berkeley sockets 
+interface provides stream-oriented (TCP) and datagram (UDP) communication with 
+features like non-blocking I/O, multiplexing (\texttt{select()}, 
+\texttt{epoll()}), and zero-copy operations. Unix domain sockets enable 
+efficient local IPC. Modern systems also provide message queues, shared memory 
+segments, and synchronization primitives for inter-process communication. For 
+our networked LLM implementation, the absence of a mature networking stack in 
+base xv6 represents one of the most significant implementation challenges.
+
+\textbf{Device Drivers and Hardware Abstraction.} Real-world operating systems 
+maintain thousands of device drivers supporting diverse hardware: GPUs, network 
+interface cards, USB devices, audio systems, and specialized accelerators. 
+These drivers employ DMA for efficient data transfer, interrupt coalescing to 
+reduce CPU overhead, and power management to conserve energy. The complexity of 
+modern hardware interfaces---with multiple queues, scatter-gather I/O, and 
+hardware virtualization support---far exceeds xv6's simple console and disk 
+drivers. For machine learning workloads, GPU support is particularly crucial; 
+frameworks like CUDA and ROCm rely on sophisticated kernel drivers to manage 
+GPU memory, schedule compute kernels, and coordinate between CPU and 
+accelerator.
+
+\textbf{Performance Optimization.} Production systems obsess over performance 
+in ways that would obscure xv6's educational clarity. Zero-copy paths avoid 
+data copying between user and kernel space. Lock-free data structures reduce 
+synchronization overhead in multi-threaded environments. Just-in-time 
+compilation accelerates interpreted languages. Profile-guided optimization 
+tunes hot paths. SIMD instruction support accelerates vector operations. For 
+LLM inference, these optimizations can mean orders of magnitude performance 
+differences---a production system might execute matrix multiplications using 
+AVX-512 SIMD instructions on a CPU or CUDA kernels on a GPU, while our xv6 
+implementation must rely on scalar floating-point operations.
+
+\textbf{Implications for Our Work.} Understanding these real-world capabilities 
+contextualizes both the challenges and achievements of porting LLM inference to 
+xv6. We operate in a constrained environment: no threading, limited memory 
+management, basic networking (which we must implement), no GPU acceleration, 
+and primitive file systems. Yet this constraint forces creative solutions and 
+reveals the minimal requirements for running complex AI workloads. Our 
+implementation demonstrates that sophisticated machine learning can function 
+without the full weight of modern OS features---though performance inevitably 
+suffers compared to optimized production deployments. The exercise validates 
+that xv6's Unix heritage provides sufficient abstractions (processes, files, 
+basic IPC) to support contemporary applications when extended thoughtfully, 
+even if those applications run far slower than on systems with decades of 
+optimization. This project thus bridges educational simplicity and real-world 
+complexity, showing both what's essential and what's optimization.

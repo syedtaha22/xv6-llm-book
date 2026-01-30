@@ -1,1 +1,507 @@
 \chapter{Persistence (Shared Memory Cache)}
+\label{chp:persistence}
+
+Persistence---the ability of a system to maintain state across sessions, 
+reboots, and failures---is a fundamental requirement for practical computing 
+systems. In the context of our xv6 LLM runtime, persistence addresses a 
+specific problem: enabling multiple programs to share large data structures 
+like model weights without redundant network transfers or memory duplication. 
+This chapter examines the persistence architecture we designed for xv6, 
+balancing the operating system's minimalist philosophy with the practical needs 
+of LLM applications.
+
+The challenge of adding persistence to xv6 is multifaceted. xv6's original 
+design prioritizes simplicity over durability---its file system resides 
+entirely in volatile memory, and system reboots erase all user data. Model 
+weights, which can require tens to hundreds of megabytes, cannot practically 
+reside in xv6's limited filesystem. Without a sharing mechanism, each program 
+invocation would require fetching weights from the network---a costly operation 
+that takes approximately 60 seconds for a 60MB model. Running multiple programs 
+sequentially or concurrently would multiply this cost unnecessarily.
+
+Our approach implements a POSIX-compliant shared memory subsystem that enables 
+any program to create named shared regions that persist beyond process 
+termination. Other programs can access these regions by name, enabling 
+efficient data sharing. For LLM inference, the pattern is straightforward: on 
+startup, a program checks if a shared region containing model weights already 
+exists. If it does, the program attaches to that existing region and proceeds 
+immediately. If not, the program fetches weights from the network, creates a 
+named shared region, populates it with the weights, and then proceeds. This 
+way, only the first execution requires a network fetch---all subsequent 
+programs reuse the cached weights. At the core of this architecture lies a 
+kernel-managed caching mechanism that transforms the economics of LLM 
+deployment in xv6's constrained environment.
+
+Modern Large Language Models present unique persistence challenges. Their 
+weight matrices, encoding knowledge acquired through training, remain static 
+during inference but must be accessible to inference programs. Without 
+efficient sharing mechanisms, each process invocation would require either 
+loading from storage (infeasible in xv6's minimal filesystem) or fetching over 
+network (prohibitively slow). The inefficiency compounds with multiple 
+processes: ten sequential inference requests without sharing would require ten 
+independent 100MB downloads, consuming 800 seconds of transfer time and 1GB of 
+cumulative bandwidth. Concurrent execution would expand memory consumption 
+proportionally while placing unreasonable load on model servers.
+
+Traditional inter-process communication mechanisms in xv6---pipes, file-based 
+sharing, message passing---fail to address these challenges adequately. They 
+either impose size limitations, incur copying overhead, or lack persistence 
+semantics. Fundamentally, these approaches involve moving data between memory 
+regions rather than enabling true zero-copy sharing of static resources across 
+process address spaces and system sessions.
+
+This chapter documents our implementation of a persistent shared memory 
+subsystem that addresses these limitations through POSIX-compliant shared 
+memory with a key innovation: persistence semantics that allow shared memory 
+segments to survive process termination, functioning as kernel-managed caches. 
+The resulting architecture enables a ``load once, reuse forever'' pattern 
+essential for practical LLM deployment in resource-constrained environments, 
+while maintaining compatibility with xv6's educational mission and minimalist 
+design philosophy.
+
+\section{The Weight Loading Problem and Architectural Response}
+
+The persistence challenge begins with model weight management, a problem first 
+introduced in Chapter~\ref{chp:weights-network} where we established the need 
+for network-based weight distribution. LLM inference requires access to 
+pre-trained weight matrices that remain constant during execution but are too 
+large for xv6's in-memory filesystem. In networked deployment scenarios where 
+xv6 clients fetch weights from remote servers via the LLM-RFTP protocol, each 
+inference request would trigger a network transfer consuming approximately 60 
+seconds for a 60MB model, while actual computation completes in roughly 5 
+seconds. This creates an extreme imbalance where network I/O accounts for over 
+90\% of total latency, rendering interactive applications impractical.
+
+The problem intensifies with multiple users or processes. Sequential inference 
+requests without sharing result in repeated full downloads, while concurrent 
+execution expands memory footprint linearly as each process maintains private 
+copies. Beyond resource waste, this pattern stresses model servers with 
+redundant requests for identical static content. Traditional xv6 IPC 
+mechanisms---limited to 512-byte pipes or file-based sharing with copying 
+overhead---cannot solve this scale problem.
+
+Our architectural response implements POSIX System V shared memory with 
+persistence extensions. Shared memory allows multiple processes to map 
+identical physical pages into their virtual address spaces, enabling zero-copy 
+sharing. The persistence innovation---segments that survive process 
+termination---enables kernel-managed caching. This creates a ``load once, reuse 
+forever'' pattern where the first process fetches and caches weights, while 
+subsequent processes attach to the existing segment without copying or network 
+transfer.
+
+The transformation in performance profile is dramatic. While the first request 
+experiences the full 60-second fetch delay, subsequent requests eliminate 
+network I/O entirely, reducing latency to just computation time 
+(\textasciitilde5 seconds)---a 12$\times$ improvement. In concurrent scenarios, 
+memory consumption drops significantly as multiple processes share the same 
+physical pages, network traffic decreases proportionally, and model server load 
+reduces substantially. For educational deployments with sequential users, 
+aggregate latency for 100 requests drops from over 100 minutes (60 seconds 
+$\times$ 100) to approximately 8.5 minutes (60 seconds + 99 $\times$ 5 
+seconds)---a 92\% reduction.
+
+\section{System Call Interface and POSIX Compliance}
+
+The implementation provides four system calls comprising the standard POSIX 
+System V shared memory API: \lstinline{shmget}, \lstinline{shmat}, 
+\lstinline{shmdt}, and \lstinline{shmctl}. These follow familiar semantics 
+while adapting to xv6's constraints and extending them with persistence 
+capabilities.
+
+The \lstinline{shmget} system call serves as the entry point for segment 
+creation and lookup:
+
+\begin{lstlisting}[language=C]
+int shmget(const char* name, int size, int flags);
+\end{lstlisting}
+
+It accepts a segment name, desired size, and flags controlling creation 
+behavior. Beyond standard flags like \lstinline{IPC_CREAT} (create if 
+nonexistent) and \lstinline{IPC_EXCL} (fail if exists), we add 
+\lstinline{SHM_PERSIST}---our key innovation that marks segments to survive 
+process termination. When invoked, \lstinline{shmget} searches the kernel's 
+global segment table for existing segments by name. On cache hit with matching 
+size, it returns the segment identifier. On cache miss with 
+\lstinline{IPC_CREAT}, the kernel allocates physical pages through 
+\lstinline{kalloc}, rounding size to page boundaries and allocating 
+non-contiguously to utilize fragmented memory.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|p{8cm}|}
+\hline
+\textbf{Flag/Command} & \textbf{Description} \\
+\hline
+\texttt{IPC\_CREAT} & Create segment if it does not exist \\
+\hline
+\texttt{IPC\_EXCL} & Fail if segment already exists (used with \texttt{IPC\_CREAT}) \\
+\hline
+\texttt{SHM\_PERSIST} & Mark segment as persistent across process exits \\
+\hline
+\texttt{SHM\_RDONLY} & Attach segment with read-only permissions \\
+\hline
+\texttt{SHM\_RDWR} & Attach segment with read-write permissions \\
+\hline
+\texttt{IPC\_RMID} & Mark segment for deletion (\texttt{shmctl} command) \\
+\hline
+\end{tabular}
+\caption{Shared Memory Flags and Commands}
+\end{table}
+
+The \lstinline{shmat} system call maps segments into process address space:
+
+\begin{lstlisting}[language=C]
+void* shmat(int shmid, void* addr, int flags);
+\end{lstlisting}
+
+It accepts a segment identifier, optional address hint (typically zero for 
+kernel selection), and permission flags (\lstinline{SHM_RDONLY} or 
+\lstinline{SHM_RDWR}). The kernel selects virtual address regions starting from 
+\lstinline{0x60000000}, scanning upward for unused space, then configures page 
+table entries to map physical pages with appropriate permissions. The function 
+returns the virtual address where the segment becomes accessible.
+
+Detachment occurs through \lstinline{shmdt}:
+
+\begin{lstlisting}[language=C]
+int shmdt(void* addr);
+\end{lstlisting}
+
+which unmaps pages from the process's page table and decrements the segment's 
+reference count. Critical to our persistence design: if the count reaches zero 
+and the segment isn't persistent, physical pages are freed; persistent segments 
+remain allocated even with zero attached processes.
+
+The \lstinline{shmctl} system call provides control operations, most notably 
+\lstinline{IPC_RMID} for marking segments for deletion:
+
+\begin{lstlisting}[language=C]
+int shmctl(int shmid, int cmd, void* buf);
+\end{lstlisting}
+
+This implements lazy deletion: it doesn't immediately free memory if processes 
+remain attached but clears the persistence flag, ensuring the segment will be 
+reclaimed when the last process detaches. This prevents disruption of active 
+users while guaranteeing eventual cleanup.
+
+\section{Kernel Data Structures and Memory Management}
+
+The shared memory subsystem maintains several key data structures within the 
+kernel that balance functionality with xv6's simplicity constraints. A global 
+segment table tracks all shared memory segments:
+
+\begin{lstlisting}[language=C]
+#define MAX_SHM_SEGMENTS 16
+#define MAX_SHM_PAGES 17825  // ~70MB capacity
+
+struct shm_segment {
+    char name[32];
+    int size;
+    int refcount;
+    int persistent;
+    uint64 pages[MAX_SHM_PAGES];
+    struct spinlock lock;
+};
+\end{lstlisting}
+
+Each segment descriptor contains the name, size, reference count, persistence 
+flag, array of physical page addresses, and synchronization lock. The 
+16-segment limit and \textasciitilde70MB per-segment capacity represent 
+practical bounds for xv6's educational context while accommodating typical LLM 
+models.
+
+Per-process attachment tracking enables proper cleanup during process exit:
+
+\begin{lstlisting}[language=C]
+// In struct proc
+struct shm_attachment {
+    int shmid;
+    uint64 va;  // Virtual address where attached
+} shm_attachments[MAX_SHM_PER_PROC];
+struct shm_segment shm_segments[MAX_SHM_SEGMENTS];
+\end{lstlisting}
+
+This tracks which segments each process has attached and at which virtual 
+addresses, necessary for correct detachment during process termination and for 
+propagating attachments to threads in our threading system.
+
+Segment creation follows a careful validation and allocation sequence. 
+\lstinline{shmget} first validates parameters, searches for existing segments 
+by name, and checks size compatibility. For new segment creation, it allocates 
+a free slot in the segment table, calculates required pages, and allocates 
+physical memory through individual \lstinline{kalloc} calls---allocating pages 
+non-contiguously allows utilization of fragmented free memory. The segment 
+initializes with name, size, persistence flag, and reference count of 1 for the 
+creating process.
+
+Attachment involves virtual memory setup through page table manipulation. 
+\lstinline{shmat} validates the segment exists and the process has available 
+attachment slots, selects a virtual address region, and creates page table 
+mappings for each of the segment's physical pages. The attachment records in 
+both the process's attachment table and the segment's reference count enable 
+proper cleanup later.
+
+Detachment reverses this process: remove page table entries, decrement 
+reference count, and if it reaches zero with no persistence, free all physical 
+pages and mark the segment slot available. The persistence check during 
+detachment implements our key innovation:
+
+\begin{lstlisting}[language=C]
+if(seg->refcount == 1 && seg->persistent) {
+    // Keep pages allocated, don't free
+    seg->refcount = 0;  // No attached processes but persistent
+}
+\end{lstlisting}
+
+This simple check enables the caching behavior essential for LLM weight sharing.
+
+\section{Persistence Mechanism and Cache Semantics}
+
+The \lstinline{SHM_PERSIST} flag represents our extension beyond standard POSIX 
+shared memory semantics. In standard implementations, shared memory segments 
+are destroyed when the last attached process terminates, requiring daemon 
+processes or filesystem backing for longevity. Our persistence mechanism allows 
+segments to survive with zero attached processes, functioning as a 
+kernel-managed cache without requiring placeholder processes.
+
+Persistent segments with zero attached processes remain in the segment table 
+with their physical pages allocated. They consume kernel memory but enable 
+dramatic performance improvements for subsequent accesses. The persistence 
+semantics are straightforward: segments persist until explicitly deleted via 
+\lstinline{shmctl} with \lstinline{IPC_RMID} or until system reboot.
+
+Cache management follows an explicit, manual model suitable for xv6's 
+educational context. Applications mark segments persistent when they contain 
+data worth caching across sessions (like model weights). The 
+\lstinline{IPC_RMID} command initiates lazy deletion---clearing the persistence 
+flag so the segment will be freed when the last process detaches. Production 
+systems might implement LRU eviction or size-based policies, but explicit 
+management aligns with xv6's philosophy of understandable behavior.
+
+For LLM weight caching, this persistence enables the essential ``load once, 
+reuse forever'' pattern. The first inference process fetches weights from 
+network (expensive operation), creates a persistent segment, and populates it. 
+When this process exits, the weights remain cached in kernel memory. Subsequent 
+processes simply attach to the existing segment (cheap operation), avoiding 
+network transfer entirely. The cache survives across user sessions and even 
+across different users on the same system.
+
+The design intentionally avoids complex cache coherence protocols. Model 
+weights are read-only during inference, eliminating write contention issues. 
+Multiple processes can attach with \lstinline{SHM_RDONLY} permissions, enabling 
+concurrent read access without synchronization overhead. This simplicity 
+matches the access patterns of LLM inference while keeping implementation 
+understandable.
+
+\section{Integration with LLM Inference Workflow}
+
+The shared memory subsystem integrates into the LLM inference architecture 
+through a wrapper function that encapsulates caching logic:
+
+\begin{lstlisting}[language=C]
+void* fetch_if_not_cached(const char* name, int expected_size, 
+                          char* (*fetch_fn)(int* size_out)) {
+    // Try cache lookup first
+    int shmid = shmget(name, expected_size, 0);
+    if(shmid >= 0) {
+        void* addr = shmat(shmid, 0, SHM_RDONLY);
+        printf("Cached data found for %s\n", name);
+        return addr;  // Cache hit
+    }
+     // Cache miss: fetch from network
+    int actual_size;
+    char* data = fetch_fn(&actual_size);
+    
+    // Create persistent cache entry
+    shmid = shmget(name, actual_size, IPC_CREAT | SHM_PERSIST);
+    void* addr = shmat(shmid, 0, SHM_RDWR);
+    memcpy(addr, data, actual_size);
+    free(data);
+    
+    printf("%s fetched and cached\n", name);
+    return addr;
+}
+\end{lstlisting}
+
+This pattern appears twice in the LLM inference program: for model weights and 
+tokenizer data. Both follow identical logic: attempt cache lookup first, fetch 
+on miss, create persistent cache entry. The separation allows independent 
+caching of weights (large, static) and tokenizer data (smaller, occasionally 
+updated).
+
+The integration transforms practical deployment scenarios. Consider classroom 
+use where students sequentially use an AI tutoring system. Without caching, 
+each student would wait 80 seconds for weight transfer. With shared memory 
+caching, only the first student experiences this delay; subsequent students 
+receive immediate responses. For 100 sequential users, aggregate latency drops 
+from over 2 hours to about 9.5 minutes---making the system practically usable 
+where it was previously impractical.
+
+Memory efficiency improvements are equally significant. Supporting ten 
+concurrent users without sharing would require 1GB for weight storage alone. 
+With shared memory, this reduces to 100MB shared across all processes, freeing 
+900MB for other uses. Network bandwidth conservation further amplifies 
+benefits: the model server serves weights once instead of repeatedly, freeing 
+capacity for additional clients or other services.
+
+\section{System Limits and Design Trade-offs}
+
+The implementation maintains practical limits that reflect deliberate 
+trade-offs between functionality and xv6's educational simplicity. The 
+16-segment limit accommodates typical use cases while preventing unbounded 
+kernel memory consumption. Each segment's \textasciitilde70MB capacity suits 
+current LLM models but would require adjustment for larger models---a 
+reasonable limitation given xv6's educational context. The shared memory 
+address region (\lstinline{0x60000000} to \lstinline{0x80000000}, 512MB) 
+provides ample virtual address space while avoiding conflicts with other memory 
+regions.
+
+The implementation maintains several practical limits:
+\begin{itemize}
+    \item Maximum 16 concurrent shared memory segments
+    \item Each segment up to 17,825 pages (approximately 70MB)
+    \item Shared memory address region: \lstinline{0x60000000} to 
+\lstinline{0x80000000} (512MB)
+    \item Kernel metadata overhead: \textasciitilde150KB per segment, 
+\textasciitilde2.4MB total for 16 segments
+\end{itemize}
+
+These limits illustrate classic systems design trade-offs. A production system 
+might support thousands of segments with dynamic sizing, but xv6's fixed tables 
+keep implementation simple and predictable. The \textasciitilde70MB per-segment 
+limit arises from using a fixed-size page array in the segment descriptor; 
+variable-sized allocation would complicate implementation significantly. These 
+explicit limits make system behavior understandable and bounded---important 
+properties for educational software.
+
+Kernel memory overhead remains modest: approximately 150KB per segment for 
+metadata, totaling \textasciitilde2.4MB for all 16 segments---negligible 
+compared to the multi-megabyte data they typically contain. The per-process 
+attachment table adds minimal per-process overhead. These overheads are 
+explicit and understandable, avoiding the hidden costs that often complicate 
+production systems.
+
+The design intentionally deviates from full POSIX compliance in ways that 
+simplify implementation while maintaining educational value. Segment 
+identifiers are direct table indices rather than opaque keys, making debugging 
+easier. There's no per-process permission checking---all processes can access 
+all segments, consistent with xv6's single-user model. The \lstinline{shmctl} 
+implementation supports only \lstinline{IPC_RMID}, omitting 
+\lstinline{IPC_STAT} and other queries that would add complexity.
+
+Despite these simplifications, code using this API remains largely portable to 
+other systems. The four-system-call interface matches POSIX practice, and the 
+persistence behavior can be emulated through daemon processes or 
+filesystem-backed memory on other platforms. This balance allows students to 
+learn transferable skills while studying a simplified implementation.
+
+\section{Testing and Validation Framework}
+
+Comprehensive testing validates the shared memory implementation through a 
+dedicated test program (\lstinline{testshm.c}) with five test cases covering 
+normal operation and edge conditions. The most critical test validates 
+persistence semantics: a child process creates a persistent segment, writes 
+data, detaches, and exits, while the parent verifies the segment remains 
+accessible after child termination---confirming that \lstinline{SHM_PERSIST} 
+enables the kernel-managed caching behavior essential for LLM weight sharing. 
+Additional tests examine lazy deletion (segments remain accessible while 
+attached despite \lstinline{IPC_RMID} marking), large buffer handling 
+(\textasciitilde60MB segments representative of model weights), cleanup 
+verification (proper reference counting and deferred deletion), and error 
+handling (invalid parameters, size mismatches, duplicate creation failures).
+
+The large buffer test is particularly important for validating realistic LLM 
+workloads. It allocates a \textasciitilde60MB segment, writes recognizable 
+patterns across all pages, and reads back to verify correct allocation and 
+mapping without corruption. This stress test ensures the memory subsystem 
+handles multi-megabyte segments reliably, as allocation failures or data 
+corruption would render the system unusable for actual model weights. The error 
+handling tests similarly prove critical for system stability, ensuring that 
+invalid operations return proper error codes rather than causing crashes or 
+undefined behavior.
+
+This testing framework provides confidence that the implementation correctly 
+handles LLM weight caching use cases while maintaining system stability. Beyond 
+validation, the test suite serves pedagogical purposes by demonstrating correct 
+usage patterns and illustrating system behavior under various conditions. This 
+shared memory system is integrated into the LLM inference workflow as described 
+in Chapter~\ref{chp:integration}
+
+
+\section{Real World}
+
+Production model serving systems handle weight persistence and sharing through 
+specialized infrastructure that differs substantially from our xv6 
+implementation, reflecting the scale, performance, and security requirements of 
+real-world deployments.
+
+Modern ML frameworks use \textbf{memory-mapped files} for weight loading rather 
+than explicit shared memory APIs. PyTorch and TensorFlow load model checkpoints 
+through \lstinline{mmap()}, which maps weight files directly into process 
+address space without reading them into memory upfront. The operating system's 
+page cache provides automatic sharing across processes---when multiple Python 
+processes load the same model file via \lstinline{mmap()}, the kernel serves 
+pages from a single cached copy, achieving zero-copy sharing without 
+application-level coordination. This approach scales to arbitrarily large 
+models (since only accessed pages consume RAM) and integrates seamlessly with 
+the OS virtual memory subsystem.
+
+For distributed inference serving hundreds of concurrent requests, production 
+systems use \textbf{model servers with in-process batching} rather than 
+inter-process weight sharing. Frameworks like TensorFlow Serving, NVIDIA 
+Triton, and vLLM run as persistent daemon processes that load models once at 
+startup and handle thousands of concurrent inference requests through internal 
+request batching and GPU kernel fusion. A single server process might have 50GB 
+of model weights loaded into GPU memory, shared across all incoming requests 
+through batch processing. This architecture eliminates weight transfer entirely 
+(the server never exits) and achieves higher throughput through GPU parallelism 
+than our sequential per-request approach.
+
+\textbf{Containerization and orchestration systems} provide another approach to 
+weight management. Kubernetes deployments package models into container images 
+stored in registries like Docker Hub or AWS ECR. When a new inference pod 
+starts, the container runtime pulls the image layers containing model weights 
+from the registry. The runtime's layer cache ensures that common base layers 
+(including weights) are downloaded once per node and shared across all 
+containers, similar to our shared memory caching but at the container layer. 
+For very large models, systems like KServe use init containers to download 
+weights from object storage (S3, GCS) into persistent volumes that multiple 
+inference pods mount read-only.
+
+The fourth major pattern is \textbf{distributed model storage with sharding}. 
+For models exceeding single-machine memory capacity (GPT-3's 175B parameters 
+require ~350GB in FP16), production systems shard weights across multiple 
+machines using frameworks like Megatron-LM or DeepSpeed. Each worker loads only 
+its shard (e.g., 1/8 of the model for an 8-GPU setup), and tensor parallelism 
+coordinates inference across shards. This approach inverts our architecture: 
+instead of caching a complete model in shared memory, the "complete" model 
+exists only as a distributed abstraction across multiple nodes, each caching 
+its shard locally.
+
+Security considerations also differ substantially. Production shared memory 
+systems implement fine-grained access controls: POSIX shared memory supports 
+user/group permissions, and Linux namespaces isolate shared memory segments 
+between containers. Our single-user xv6 implementation allows any process to 
+access any segment, which would be unacceptable in multi-tenant production 
+environments where model weights may be proprietary or customer data may be 
+privacy-sensitive.
+
+Production persistence mechanisms must handle failures and updates that our 
+implementation avoids. When a model server crashes, orchestration systems like 
+Kubernetes restart it automatically, and health checks ensure it's ready before 
+routing traffic. Model updates require careful coordination: blue-green 
+deployments run old and new model versions simultaneously, gradually shifting 
+traffic to the new version while monitoring for regressions. Our 
+approach---shared memory persists until explicit deletion or reboot---works for 
+a single-user educational system but would complicate production updates where 
+stale cached weights could serve incorrect results.
+
+Finally, \textbf{edge and mobile deployment} presents constraints closer to our 
+xv6 environment. Mobile apps running on-device LLMs (like iOS 18's Apple 
+Intelligence) face limited memory and storage similar to xv6. These systems use 
+aggressive quantization (4-bit weights), memory-mapped model files, and 
+OS-level caching. Android's NNAPI and iOS's Core ML provide system services 
+that cache compiled models across app launches, conceptually similar to our 
+persistent shared memory but integrated into the mobile OS frameworks. The 
+principle---avoid redundant loading through OS-managed caching---transfers 
+directly, even as implementation details differ.

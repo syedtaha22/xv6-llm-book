@@ -1,1 +1,417 @@
 \chapter{Scheduling}
+\label{chp:scheduling}
+
+CPU scheduling represents one of the most fundamental and consequential 
+decisions in operating system design, determining which processes run when and 
+for how long. xv6 originally implemented only a simple Round Robin scheduler, 
+sufficient for its educational purpose but lacking the sophistication to handle 
+diverse workloads or demonstrate scheduling trade-offs. This chapter documents 
+our implementation, benchmarking, and comparative analysis of three distinct 
+CPU schedulers in xv6: the original Round Robin scheduler, a Priority scheduler 
+for deterministic execution ordering, and a Multi-Level Feedback Queue (MLFQ) 
+scheduler for adaptive behavior. Through rigorous experimentation with LLM 
+inference workloads and synthetic benchmarks, we uncover performance 
+characteristics that provide valuable insights into scheduler behavior in 
+constrained environments.
+
+Scheduling algorithms embody fundamentally different philosophies about 
+resource allocation and process management. Round Robin implements strict 
+fairness through time-sliced rotation, ensuring no process starves but 
+providing no priority distinctions. Priority scheduling enforces a rigid 
+hierarchy where higher-priority processes always preempt lower-priority ones, 
+essential for real-time systems while requiring careful management to prevent 
+indefinite postponement. MLFQ adapts dynamically to process behavior, rewarding 
+interactive processes that block frequently with elevated priority while 
+gradually demoting CPU-bound processes to lower queues, attempting to 
+approximate optimal scheduling without foreknowledge of execution patterns.
+
+Our implementation allows compile-time selection between schedulers through 
+conditional compilation, enabling direct comparison under identical workloads. 
+We evaluate each scheduler using both synthetic CPU-intensive benchmarks and 
+actual LLM inference, measuring completion time, fairness, priority enforcement 
+effectiveness, scheduling overhead, and compatibility with our threading 
+system. The results provide a comprehensive understanding of how different 
+scheduling policies perform for CPU-bound workloads like LLM inference in xv6's 
+educational environment.
+
+Beyond performance comparison, the scheduler implementations serve as an 
+exploration of fundamental operating system concepts. Algorithms, modifying 
+parameters, and observing effects on system behavior---witnessing 
+priority-based execution ordering in the Priority scheduler, adaptive queue 
+transitions in MLFQ, and strict fairness in Round Robin can be examined. The 
+implementations demonstrate how abstract scheduling policies translate to 
+concrete code decisions about data structures, locking, and state transitions. 
+Together, they provide a comprehensive view of scheduling trade-offs relevant 
+to both pedagogical understanding and real-world system design.
+
+\section{Scheduling and xv6's Execution Model}
+
+CPU schedulers make decisions at specific triggering events: when a process 
+voluntarily yields the CPU, when its time slice expires, when it blocks for 
+I/O, when it terminates, or when a higher-priority process becomes runnable. 
+The scheduler maintains data structures (typically queues) of runnable 
+processes and applies a policy to select which process runs next. xv6's 
+execution model, with its periodic timer interrupts and voluntary yield points, 
+provides natural decision points for scheduling decisions.
+
+Scheduling policies balance competing objectives that often conflict. 
+Throughput maximization favors long runs of CPU-bound processes. Responsiveness 
+prioritizes interactive processes with short CPU bursts. Fairness ensures all 
+processes receive equitable CPU time. Priority enforcement respects importance 
+hierarchies. Overhead minimization avoids consuming excessive CPU for 
+scheduling decisions themselves. Different schedulers weight these objectives 
+differently based on their intended use cases.
+
+xv6 originally implemented a straightforward Round Robin scheduler where all 
+runnable processes resided in a single queue. On each scheduling decision, the 
+scheduler selected the next process in the queue, giving each a fixed time 
+slice (initially 1 tick, approximately 10ms). This provided excellent fairness 
+and simplicity but lacked priority awareness or adaptation to process behavior. 
+Our extensions preserve this scheduler as a baseline while adding Priority and 
+MLFQ alternatives.
+
+The scheduling infrastructure modifications extend xv6's process control block 
+with scheduler-specific fields while maintaining backward compatibility. 
+Priority scheduling adds a priority field (0-31, with 0 being highest). MLFQ 
+adds queue level, remaining time slice, and last queue transition time. These 
+fields are conditionally compiled to avoid bloating the kernel when not needed. 
+We also add a \lstinline{setpriority()} system call for dynamic priority 
+adjustment, enabling testing and demonstration of priority effects.
+
+Conditional compilation allows seamless switching between schedulers at build 
+time. The Makefile accepts a SCHED\_FLAG parameter that translates to 
+preprocessor definitions, controlling which scheduler implementation gets 
+compiled into the kernel. This approach maintains code clarity---each scheduler 
+resides in its own file with complete implementation---while ensuring only one 
+scheduler occupies kernel memory at runtime.
+
+\section{Round Robin Scheduler: Baseline Implementation}
+
+The Round Robin scheduler, xv6's original and default scheduler, implements a 
+simple but effective time-sharing policy. All runnable processes reside in a 
+single queue, and the scheduler iterates through this queue in circular 
+fashion, giving each process a fixed time slice before moving to the next. This 
+algorithm provides strict fairness: every runnable process receives equal CPU 
+time regardless of behavior or importance.
+
+The implementation scans the entire process table on each scheduling decision, 
+selecting the first runnable process encountered. This linear scan has O(n) 
+complexity where n is the maximum number of processes (NPROC, typically 64). 
+While inefficient for large n, this simplicity aligns with xv6's educational 
+focus---the code clearly demonstrates the scheduling policy without complex 
+data structure management.
+
+Time slice enforcement occurs in the timer interrupt handler 
+(\lstinline{usertrap} in \lstinline{kernel/trap.c}). Each tick (approximately 
+0.01 seconds), the handler increments the current process's run time counter. 
+When this counter exceeds TIME\_SLICE (configurable, default 5 ticks), the 
+handler calls \lstinline{yield()}, causing the process to relinquish the CPU 
+voluntarily. The scheduler then selects the next runnable process.
+
+Round Robin exhibits several advantageous properties for general-purpose 
+workloads. Its fairness guarantee prevents starvation---every runnable process 
+eventually runs. Deterministic rotation provides predictable latency bounds. 
+Minimal scheduling overhead (linear scan) leaves more CPU for useful work. No 
+priority distinctions simplify reasoning about system behavior.
+
+However, Round Robin has significant limitations for specialized workloads. It 
+cannot prioritize important processes over less important ones---critical 
+system tasks receive no preferential treatment. It cannot distinguish between 
+interactive and CPU-bound processes---a long-running computation receives the 
+same time slice as a short keyboard handler. The fixed time slice represents a 
+compromise that may be too long for interactive responsiveness or too short for 
+computational efficiency.
+
+For LLM inference workloads---purely CPU-bound with similar importance---Round 
+Robin's limitations matter less while its advantages shine. All worker threads 
+are equally important and benefit from fair CPU sharing. The modest scheduling 
+overhead leaves more cycles for actual computation. The predictable time 
+slicing enables straightforward reasoning about parallel performance.
+
+\section{Priority Scheduler: Deterministic Execution Ordering}
+
+The Priority scheduler implements strict priority-based scheduling where 
+higher-priority processes (lower numerical values, 0 being highest) always run 
+before lower-priority processes. This policy provides deterministic execution 
+ordering essential for real-time systems where meeting deadlines depends on 
+predictable scheduling behavior.
+
+Our implementation scans the entire process table on each scheduling decision, 
+selecting the runnable process with the smallest priority value (highest 
+priority). Tie-breaking uses process ID as a secondary key. This O(n) scan 
+maintains implementation simplicity and clarity---the priority comparison logic 
+is immediately visible while preserving educational value.
+
+The scheduler respects priority at both voluntary and involuntary yield points. 
+When a process calls \lstinline{yield()} (voluntary), the scheduler selects the 
+highest-priority runnable process, which may be the same process if it remains 
+highest priority. When a time slice expires (involuntary), the timer interrupt 
+handler forces a yield, again triggering priority-based selection.
+
+The \lstinline{setpriority()} system call enables dynamic priority adjustment, 
+allowing processes to change their own or others' priorities. This enables 
+testing scenarios with mixed priorities and demonstration of priority effects. 
+Priorities range from 0 (highest) to 31 (lowest), with a default of 10 for 
+newly created processes.
+
+Priority scheduling provides strong guarantees valuable for specific 
+applications. Real-time systems can ensure critical tasks meet deadlines by 
+assigning them high priorities. Interactive systems can keep the foreground 
+responsive by assigning it higher priority than background computation. Systems 
+with clear importance hierarchies can enforce them directly through priority 
+assignments.
+
+For LLM inference, priority scheduling offers the benefit that the master 
+coordination thread could receive higher priority than worker threads to 
+maintain pipeline efficiency and ensure proper orchestration of parallel 
+computations. This can help maintain system responsiveness even under heavy 
+computational load.
+
+\section{Multi-Level Feedback Queue Scheduler: Adaptive Behavior}
+
+The Multi-Level Feedback Queue scheduler implements an adaptive algorithm that 
+dynamically adjusts process priorities based on observed behavior. Originally 
+developed for CTSS (Compatible Time-Sharing System) in 1962, MLFQ aims to 
+approximate optimal scheduling without prior knowledge of process 
+characteristics by learning from actual execution patterns.
+
+Our implementation maintains three priority queues with different time slices:
+\begin{itemize}
+    \item Queue 0 (highest priority): 1-tick time slices
+    \item Queue 1 (medium priority): 2-tick time slices
+    \item Queue 2 (lowest priority): 4-tick time slices
+\end{itemize}
+
+Processes begin in the highest-priority queue (Queue 0). If a process uses its 
+entire time slice (indicating CPU-bound behavior), it's demoted to the next 
+lower queue. If a process blocks for I/O before its time slice expires 
+(indicating interactive behavior), it remains in the same queue. Every 100 
+ticks, all processes receive a priority boost---moved to Queue 0---to prevent 
+starvation.
+
+The scheduler searches queues in priority order (0→1→2), selecting the 
+first runnable process found. Within each queue, processes are scheduled Round 
+Robin. This hybrid approach gives interactive processes preferential treatment 
+while still providing fairness within priority levels.
+
+Time slice tracking occurs in the timer interrupt handler, which decrements the 
+current process's remaining time slice. When this reaches zero, the handler 
+notes that the process used its full allocation. During the subsequent 
+scheduling decision, if the process exhausted its time slice and isn't in the 
+lowest queue, it's demoted.
+
+I/O reward mechanism requires detecting when processes block before their time 
+slices expire. xv6's \lstinline{sleep()} function, called when processes await 
+I/O or synchronization, provides a natural hook. Before sleeping, we check if 
+the process has substantial remaining time slice; if so, we record that it 
+exhibited interactive behavior and should not be demoted.
+
+The priority boost every 100 ticks ensures no process starves indefinitely. 
+Even CPU-bound processes that quickly demote to the lowest queue periodically 
+receive promotion to the highest queue, guaranteeing eventual execution. The 
+boost interval represents a tunable parameter balancing starvation prevention 
+against queue stability.
+
+MLFQ achieves several desirable properties simultaneously. It rewards 
+interactive processes with quick response times by keeping them in 
+high-priority queues. It penalizes CPU-bound processes with longer latency by 
+demoting them, preventing them from monopolizing the CPU. It prevents 
+starvation through periodic priority boosts. It adapts to changing process 
+behavior over time.
+
+For LLM inference---purely CPU-bound with no I/O---all worker threads quickly 
+demote to the lowest queue (Queue 2), where they effectively receive Round 
+Robin scheduling with 4-tick time slices. The periodic priority boost every 100 
+ticks provides fairness guarantees while maintaining the system's adaptive 
+characteristics.
+
+\section{Benchmarking Methodology and Test Infrastructure}
+
+To evaluate scheduler performance objectively, we developed a comprehensive 
+benchmarking suite that measures key metrics under controlled conditions. Our 
+testing follows rigorous methodology to ensure reproducibility and meaningful 
+comparison.
+
+The test infrastructure includes:
+\begin{enumerate}
+    \item Synthetic CPU-bound workloads that perform controlled computation 
+without I/O
+    \item Actual LLM inference with varying thread counts and prompt lengths
+    \item Mixed interactive/CPU-bound simulations to test adaptive scheduler 
+behavior
+    \item Priority enforcement tests with processes at different priority levels
+\end{enumerate}
+
+The synthetic workload performs 10 million integer iterations---a predictable 
+CPU-bound task that allows precise timing without I/O variability. We test with 
+6 concurrent processes to create contention while remaining within xv6's 
+capacity. One process receives high priority (0) while others receive low 
+priority (31) to test priority enforcement.
+
+For LLM inference testing, we use our standard test cases (T1-T4) with thread 
+counts from 1 to 7. We measure end-to-end latency, throughput (tokens/second), 
+and time distribution across computational phases. We also track 
+scheduler-specific overhead through cycle counting at scheduling decision 
+points.
+
+The comprehensive testing reveals not only raw performance but also behavioral 
+characteristics---how each scheduler handles contention, priority, 
+interactivity, and threading scenarios.
+
+\section{Performance Analysis and Comparative Results}
+
+Our benchmarking produces clear, consistent results that provide insights into 
+scheduler behavior for CPU-bound workloads in xv6's environment. We evaluate 
+each scheduler using the same four test cases (T1-T4) from Chapter~11, 
+measuring throughput and end-to-end latency with 3 worker threads.
+
+\subsection{Round Robin Scheduler Performance}
+
+Round Robin performance characteristics were established in 
+Chapter~\ref{chp:parallel}, where comprehensive benchmarking showed consistent 
+throughput around 15 tokens/second across all test cases with 3 threads. The 
+scheduler achieved approximately 2$\times$ speedup over single-threaded 
+execution, with end-to-end latencies ranging from 3.5 seconds (50 tokens) to 7 
+seconds (100 tokens). These results demonstrate Round Robin's stable, 
+predictable behavior for CPU-bound parallel workloads.
+
+The fairness guarantee inherent in Round Robin ensures that all worker threads 
+receive equal CPU time, preventing any thread from monopolizing resources while 
+others starve. For LLM inference where all worker threads have identical 
+computational characteristics, this fairness translates directly to efficient 
+parallel execution. The minimal scheduling overhead of the linear process table 
+scan leaves more CPU cycles available for actual computation, contributing to 
+the strong performance observed in practice.
+
+\subsection{Priority Scheduler Performance}
+
+Priority scheduling demonstrates comparable performance to Round Robin for our 
+LLM inference workload. Testing with 3 threads shows throughput ranging from 
+14.7 to 15.5 tokens/second across the four test cases, with end-to-end 
+latencies of 3.4-3.8 seconds for 50-token generation and 6.9-7.2 seconds for 
+100-token generation. These numbers closely match Round Robin's performance, as 
+expected given that all worker threads operate at the same priority level and 
+exhibit similar CPU-bound behavior.
+
+The key advantage of Priority scheduling manifests when threads have different 
+priority assignments. In configurations where the master coordination thread 
+receives higher priority than worker threads, Priority scheduling ensures that 
+coordination overhead doesn't interfere with the computational pipeline. 
+However, for purely CPU-bound parallel workloads where all threads have equal 
+importance, the priority mechanism provides little benefit over Round Robin 
+while adding complexity to priority management.
+
+Priority enforcement testing confirms that the scheduler correctly respects 
+priority assignments. High-priority processes reliably preempt lower-priority 
+ones, providing the deterministic execution ordering essential for real-time 
+systems or workflows with clear importance hierarchies. This characteristic 
+makes Priority scheduling valuable for systems beyond pure computational 
+parallelism, though it offers limited advantage for our specific LLM inference 
+use case.
+
+\subsection{MLFQ Scheduler Performance}
+
+MLFQ shows degraded performance compared to Round Robin for our CPU-bound LLM 
+workload. Testing with 3 threads yields throughput of only 12.6-13.1 
+tokens/second across the test cases—approximately 15-20\% slower than Round 
+Robin. End-to-end latencies increase correspondingly: 4.1-4.3 seconds for 
+50-token generation and 8.1-8.3 seconds for 100-token generation, representing 
+roughly 10-15\% increases over Round Robin.
+
+This performance degradation stems from MLFQ's design being optimized for mixed 
+interactive and CPU-bound workloads, not uniform CPU-bound parallelism. Our LLM 
+worker threads exhibit purely CPU-intensive behavior with no I/O blocking. 
+MLFQ's feedback mechanism quickly demotes all threads to the lowest-priority 
+queue (Queue 2) where they receive Round Robin scheduling with 4-tick time 
+slices. The periodic priority boost every 100 ticks temporarily promotes 
+threads back to Queue 0, creating unnecessary context switches and queue 
+transitions that add overhead without providing benefit.
+
+The adaptive queue management that makes MLFQ effective for general-purpose 
+systems becomes counterproductive for workloads like LLM inference. The 
+algorithm's learning mechanism has nothing meaningful to learn from—all 
+threads behave identically, making the dynamic priority adjustments and queue 
+transitions pure overhead. The longer time slices in lower queues (4 ticks vs. 
+Round Robin's 5 ticks) don't compensate for the increased scheduling complexity 
+and frequent priority boosts.
+
+\subsection{Scheduler Selection for LLM Inference}
+
+Based on these results, we retained Round Robin as the default scheduler for 
+the xv6-LLM system. Round Robin provides the best combination of performance, 
+simplicity, and predictability for our CPU-bound parallel workload. Its 
+fairness guarantee ensures balanced execution across worker threads, its 
+minimal overhead maximizes CPU availability for computation, and its 
+deterministic behavior simplifies reasoning about parallel performance.
+
+Priority scheduling offers comparable performance but adds complexity through 
+priority management without providing meaningful benefits when all threads have 
+equal importance. MLFQ's adaptive behavior, while theoretically appealing, 
+introduces overhead that degrades performance for uniform CPU-bound workloads. 
+The 15-20\% throughput reduction under MLFQ makes it unsuitable despite its 
+sophistication.
+
+This outcome illustrates an important principle in systems design: more 
+sophisticated algorithms aren't always better. The "right" scheduler depends 
+critically on workload characteristics. MLFQ excels at balancing interactive 
+and batch workloads, but our LLM inference represents a specialized case where 
+simpler Round Robin proves superior. The measurements validate Round Robin's 
+continued use as xv6's default scheduler while demonstrating that alternative 
+schedulers remain available for workloads with different characteristics.
+
+\section{Real World}
+
+Production operating systems employ scheduler designs far more sophisticated 
+than our xv6 implementations, reflecting the demands of diverse workloads and 
+massively parallel hardware. We examine two fundamental differences that 
+illustrate the gap between educational and production schedulers.
+
+\textbf{Linux's Completely Fair Scheduler (CFS)} represents a fundamentally 
+different approach from classic time-slice algorithms like Round Robin. Rather 
+than maintaining explicit priority queues or fixed time slices, CFS models an 
+"ideal multitasking CPU" that runs all tasks simultaneously, each receiving 
+$1/n$ of CPU time. In practice, CFS tracks how much CPU time each task has 
+received (its "virtual runtime") and always selects the task with the minimum 
+virtual runtime to run next, implemented using a red-black tree that allows 
+$O(\log n)$ selection. Priority is incorporated through weighting: 
+higher-priority tasks accumulate virtual runtime more slowly, effectively 
+receiving more CPU time while still allowing low-priority tasks to make 
+progress and preventing starvation. CFS also implements group scheduling to 
+prevent multi-threaded processes from monopolizing CPU by creating many 
+threads—all threads from a process form a group that receives fair CPU time 
+as a unit, then CFS subdivides that time among the threads. This addresses the 
+fairness problem we noted with Round Robin, where a 10-thread process would 
+receive 10× more CPU than a single-threaded process.
+
+\textbf{Real-time scheduling} for systems requiring deterministic timing 
+guarantees employs strict priority preemption with schedulability analysis. 
+Linux's SCHED\_FIFO and SCHED\_RR policies ensure higher-priority tasks always 
+preempt lower-priority tasks, while Rate Monotonic Scheduling assigns 
+priorities based on task period (shorter period = higher priority) and 
+mathematically guarantees all tasks meet deadlines up to 69\% CPU utilization. 
+Production real-time systems also implement priority inheritance to prevent 
+priority inversion—the classic example being NASA's Mars Pathfinder rover, 
+where a high-priority task blocked waiting for a resource held by a 
+low-priority task that was preempted by a medium-priority task, causing system 
+resets until priority inheritance was enabled. When a low-priority task holds a 
+lock needed by a high-priority task, it temporarily inherits the high priority 
+to finish quickly and release the lock—a mechanism our simple mutex 
+implementation entirely lacks.
+
+Modern \textbf{ML inference systems} primarily schedule work on GPUs rather 
+than CPUs, requiring specialized approaches. NVIDIA's Multi-Instance GPU (MIG) 
+physically partitions a single GPU into up to seven isolated instances with 
+dedicated memory and compute resources, enabling true multi-tenancy where 
+different inference workloads run without interference. Application-level 
+schedulers like NVIDIA Triton implement dynamic batching: incoming requests 
+queue in priority-ordered buffers, and the scheduler waits up to a configurable 
+timeout (e.g., 5ms) to accumulate compatible requests before submitting a batch 
+to the GPU, trading slight latency for much higher throughput by better 
+utilizing GPU parallelism.
+
+These production schedulers illustrate how real systems handle complexity our 
+educational implementations deliberately avoid—CFS's proportional fairness 
+through elegant mathematics, real-time guarantees through formal analysis and 
+priority inheritance, and GPU scheduling with hierarchical multiplexing across 
+processes and batches. Each represents sophisticated engineering solving real 
+problems that simplified educational schedulers cannot address.

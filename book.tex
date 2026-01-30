@@ -1,9 +1,3 @@
-% This is for an aggregated report. DO NOT TOUCH
-% No touchy oka?
-% Will consolidate all the reports here so that I can 
-% get a print out. 
-% why? SELF HAPPINESS....hmph
-
 \documentclass[12pt]{book}
 \usepackage[T1]{fontenc}
 \usepackage{times}
@@ -11,7 +5,6 @@
 \usepackage{graphicx}
 \usepackage{xcolor}
 \usepackage{url}
-% \usepackage{showidx}
 \usepackage{imakeidx}
 \usepackage{booktabs}
 \usepackage{url}
@@ -19,15 +12,35 @@
 \usepackage{fullpage}
 \usepackage{soul}
 \usepackage[utf8]{inputenc}
-% \usepackage{gnuplot-lua-tikz}
+\usepackage{amsmath} 
+
+\usepackage{tikz}
+\usetikzlibrary{shapes,arrows,positioning}
 
 \usepackage{hyperref}  % should be last
+\hypersetup{
+  pdfborder={0 0 0}
+}
+
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+
+\lstdefinestyle{mystyle}{  
+    commentstyle=\color{codegreen},
+    keywordstyle=\bfseries\color{magenta},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,                
+    showstringspaces=false,
+    xleftmargin=0.5cm
+}
+\lstset{style=mystyle}
 
 % One space after periods
 \frenchspacing
 
-\hypersetup{pdfauthor={Russ Cox, Frans Kaashoek, Robert Morris},
-            pdftitle={xv6: a simple, Unix-like teaching operating system},}
+\hypersetup{pdfauthor={Syed Taha, Hamna Sajid, Hadiya Muneeb, Zarmeen Rahman},
+            pdftitle={From Boot to Inference: Building an LLM Runtime in xv6},}
   
 \lstset{basicstyle=\small\ttfamily}
 \lstset{morecomment=[is]{[[[}{]]]}}
@@ -39,9 +52,6 @@
 \newcommand{\fileref}[1]{\small{\textcolor{red}{(#1)}}}
 \newcommand{\lineref}[2]{\small{\textcolor{red}{(#1:#2)}}}
 \newcommand{\linerefs}[3]{\small{\textcolor{red}{(#1:#2-#3)}}}
-
-% MFK: this (or file:) gives a security alert
-% \newcommand{\showlineref}[3]{\href{run:./xv6-riscv-src/#1:#2}{\small{(\textcolor{blue}{#3})}}}
 
 \newcommand{\showfileref}[2]{\href{\github/#1}{\small{(\textcolor{blue}{#2})}}}
 \newcommand{\showlineref}[3]{\href{\github/#1\#L#2}{\small{(\textcolor{blue}{#3})}}}
@@ -56,8 +66,6 @@
 \newcommand{\note}[1]{\insertnote{blue}{NOTE}{#1}}
 \newcommand{\rtm}[1]{\insertnote{red}{RTM}{#1}}
 \newcommand{\mfk}[1]{\insertnote{red}{MFK}{#1}}
-%% for publishing book without notes
-%\renewcommand{\insertnote}[3]{}
 
 \title{\textbf{From Boot to Inference: Building an LLM Runtime in xv6}}
 \author{Syed Taha \and Hamna Sajid \and Hadiya Muneeb \and Zarmeen Rahman}
@@ -71,7 +79,10 @@
 \tableofcontents
 
 \input{acks}
+\addcontentsline{toc}{chapter}{Foreword and acknowledgments}
+
 \input{preface}
+\addcontentsline{toc}{chapter}{Preface}
 
 % Part 1: Environment
 \part{Environment}
@@ -97,6 +108,7 @@
 \input{p3-chp14-scheduling}
 
 \input{conclusion}
+\addcontentsline{toc}{chapter}{Conclusion}
 
 {
 % The following prevents latex from splitting a bibliography entry with a page
@@ -108,7 +120,9 @@
 % care about.
 %\bibliographystyle{plainnat}
 \bibliographystyle{plain}
-\bibliography{book}
+\nocite{*}
+\bibliography{bibliography}
+\addcontentsline{toc}{chapter}{Bibliography}
 }
 
 \printindex

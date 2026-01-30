@@ -1,1 +1,388 @@
+% p2-chp08-weights-network.tex
 \chapter{The Problem of Weights: Need for a Network Stack}
+\label{chp:weights-network}
+
+Large Language Models are fundamentally defined by their weights---the billions 
+of learned parameters that encode linguistic knowledge and patterns. For even 
+modest models like Llama2-15M, these weights occupy approximately 60MB of 
+storage (15 million parameters $\times$ 4 bytes per float32). Larger production 
+models like Llama2-7B require 28GB, while models like GPT-3 exceed 700GB. This 
+presents an immediate and insurmountable problem for xv6: the filesystem simply 
+cannot accommodate these files.
+
+The original xv6 filesystem, as described in the xv6 textbook, allocates a 
+small, fixed-size disk image---typically 100KB for the in-memory filesystem 
+variant used in early labs. Even with modifications to expand the filesystem, 
+xv6's simple design lacks support for files of arbitrary size. The filesystem 
+uses direct blocks and a single level of indirect blocks, limiting individual 
+file sizes to a few megabytes at most. More fundamentally, xv6 runs in QEMU 
+with a predefined disk image that must be constructed at build time. Embedding 
+a 60MB weight file into the xv6 kernel image or filesystem image is 
+infeasible---it would bloat build times, complicate version control, and 
+fundamentally violate the pedagogical simplicity that makes xv6 valuable.
+
+However, while xv6's disk storage is constrained, its RAM is not. QEMU can be 
+configured to provide xv6 with hundreds of megabytes or even gigabytes of 
+virtual memory. A 60MB weight file, though too large for the filesystem, fits 
+comfortably in RAM. This observation suggests a solution: instead of storing 
+weights in xv6's filesystem, fetch them from an external source over the 
+network and hold them in memory during inference.
+
+This chapter establishes the architectural approach for weight management in 
+xv6 and presents the implementation of a UDP-based network stack that enables 
+communication with external servers. Chapter~\ref{chp:client-server} will cover 
+the client-server protocol for fetching weights, and 
+Chapter~\ref{chp:persistence} will address how to persist weights across runs 
+without relying on the filesystem.
+
+\section{The Weight Problem and Solution Architecture}
+
+The core challenge can be stated simply: LLM weights are too large for xv6's 
+filesystem but small enough for RAM. The solution follows naturally: fetch 
+weights from an external server over the network when needed, store them in 
+memory during inference, and implement persistence mechanisms to avoid 
+redundant fetches.
+
+Consider the basic workflow for running LLM inference in xv6:
+
+\begin{enumerate}
+    \item User invokes \texttt{llama2} program with a model name (e.g., 
+\texttt{stories15M})
+    \item Program contacts external weight server over network
+    \item Server responds with weight file contents (60MB for 
+\texttt{stories15M})
+    \item Program receives weights, verifies integrity, stores in memory
+    \item Program runs inference using in-memory weights
+    \item Program completes and exits
+\end{enumerate}
+
+This workflow has an obvious inefficiency: each invocation requires a network 
+fetch. Downloading 60MB over the virtual network takes time---in our 
+measurements, approximately 60 seconds on QEMU's default network configuration. 
+For interactive use, where a user might run multiple inferences with the same 
+model, this repeated fetching is unacceptable.
+
+The solution requires a \textbf{persistence mechanism}. Weights fetched once 
+should remain available for subsequent runs, eliminating redundant network 
+transfers. However, implementing persistence in xv6 presents challenges. The 
+filesystem cannot hold the weights directly. Traditional approaches like 
+memory-mapped files or shared memory regions require kernel support xv6 lacks.
+
+Before addressing persistence, we must first enable network communication. The 
+remainder of this chapter focuses on implementing a UDP-based network stack in 
+xv6, providing the foundation for weight fetching in 
+Chapter~\ref{chp:client-server} and persistence in 
+Chapter~\ref{chp:persistence}.
+
+\section{Network Stack Requirements and Design}
+
+To fetch weights from an external server, xv6 needs network connectivity. The 
+requirements are straightforward:
+\begin{itemize}
+    \item \textbf{Transport Protocol}: UDP provides sufficient reliability for 
+our controlled QEMU environment while avoiding TCP's complexity
+    \item \textbf{Hardware Interface}: QEMU's emulated E1000 network card, 
+already supported by xv6 networking labs
+    \item \textbf{Kernel Integration}: System calls for binding ports, sending 
+packets, and receiving packets
+    \item \textbf{Server Discovery}: Hardcoded server IP address (the QEMU 
+host) to avoid DNS complexity
+\end{itemize}
+
+The network stack architecture follows the standard layered model: the E1000 
+driver handles hardware interaction (transmit/receive rings, DMA), the IP layer 
+routes packets, the UDP layer demultiplexes to ports, and system calls expose 
+the functionality to user programs.
+
+\section{Kernel-Level xv6 Network Stack Implementation}
+
+The network stack implementation builds on xv6's existing E1000 driver 
+infrastructure, which provides low-level packet transmission and reception. Our 
+implementation adds the IP and UDP protocol layers, system calls for user-space 
+networking, and the necessary kernel data structures for packet queuing and 
+port management.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    layer/.style={rectangle, draw=black, thick, minimum width=8cm, minimum height=0.8cm},
+]
+
+% Layers
+\node[layer, fill=blue!20] (app) {Application Layer};
+\node[layer, fill=green!20, below=-0.5pt of app] (transport) {Transport Layer (UDP)};
+\node[layer, fill=yellow!20, below=-0.5pt of transport] (network) {Network Layer (IP)};
+\node[layer, fill=orange!20, below=-0.5pt of network] (link) {Link Layer (Ethernet)};
+\node[layer, fill=red!20, below=-0.5pt of link] (physical) {Physical Layer};
+
+% Left side labels (User Space, Kernel Space, etc.)
+\node[align=right, left=0.1cm of app] {User Space};
+\node[align=right, left=0.1cm of transport] {Kernel Space};
+\node[align=right, left=0.1cm of network] {Kernel Space};
+\node[align=right, left=0.1cm of link] {Driver};
+\node[align=right, left=0.1cm of physical] {Hardware};
+
+% Right side labels (Layer numbers)
+\node[align=left, right=0.1cm of app] {Layer 5};
+\node[align=left, right=0.1cm of transport] {Layer 4};
+\node[align=left, right=0.1cm of network] {Layer 3};
+\node[align=left, right=0.1cm of link] {Layer 2};
+\node[align=left, right=0.1cm of physical] {Layer 1};
+
+\end{tikzpicture}
+\caption{Network Protocol Layers in xv6 (TCP/IP Model)}
+\label{fig:network-layers}
+\end{figure}
+
+\subsection{Hardware Foundation: QEMU E1000 Network Interface}
+
+QEMU emulates an Intel E1000 network interface card, which the kernel accesses 
+via Memory-Mapped I/O (MMIO). During kernel initialization in \texttt{vm.c}, 
+critical address ranges are mapped into kernel virtual memory:
+
+\begin{lstlisting}[language=C]
+// PCI-E configuration space for device discovery
+kvmmap(kpgtbl, 0x30000000L, 0x30000000L, 0x10000000, PTE_R | PTE_W);
+
+// E1000 device registers for direct hardware control  
+kvmmap(kpgtbl, 0x40000000L, 0x40000000L, 0x20000, PTE_R | PTE_W);
+\end{lstlisting}
+
+These mappings allow the kernel to interact directly with the NIC's control 
+registers and data buffers. The build system is configured through 
+\texttt{lab.mk} by setting \texttt{LAB=net}, which activates network-specific 
+compilation flags and includes networking components in the kernel build.
+
+\subsection{Descriptor Rings: Hardware-Software Communication}
+
+The E1000 driver communicates with the hardware through \textbf{descriptor 
+rings}---circular queues of descriptors that specify packet buffers. Each 
+descriptor contains a buffer's physical address, length, and status flags. The 
+hardware and software share these rings:
+
+\begin{itemize}
+    \item \textbf{Transmit Descriptor Ring}: Kernel writes descriptors for 
+outgoing packets; hardware processes them and sets status bits when 
+transmission completes
+    \item \textbf{Receive Descriptor Ring}: Kernel pre-allocates buffers and 
+writes descriptors; hardware fills buffers with incoming packets and sets 
+status bits
+\end{itemize}
+
+The kernel manages ring positions through tail registers: writing to the 
+Transmit Descriptor Tail (TDT) register signals new packets for transmission, 
+while writing to the Receive Descriptor Tail (RDT) register indicates processed 
+packets with replenished buffers.
+
+\subsection{Packet Transmission}
+
+Transmitting a packet follows a producer-consumer pattern where the kernel 
+produces packets and the hardware consumes them. The kernel function 
+\texttt{e1000\_transmit()} is called with a complete Ethernet frame in a 
+buffer. To ensure thread safety, the implementation acquires a spinlock for 
+exclusive access to the transmit ring, then reads the TDT register to locate 
+the next available descriptor slot:
+
+\begin{lstlisting}[language=C]
+acquire(&e1000_lock);
+uint32 tail = regs[E1000_TDT];
+\end{lstlisting}
+
+Before using a descriptor, the driver checks the Descriptor Done (DD) status 
+bit. If this bit is not set, the hardware is still processing a previous packet 
+in that slot, indicating the ring is full. In this case, transmission fails and 
+the caller must retry later. For available descriptors, the driver first frees 
+any previous buffer to prevent memory leaks, then populates the descriptor with 
+the new packet's physical address, length, and command flags:
+
+\begin{lstlisting}[language=C]
+if (tx_ring[tail].addr != 0) {
+  kfree((char *)tx_ring[tail].addr);
+}
+tx_ring[tail].addr = (uint64)buf;
+tx_ring[tail].length = len;
+tx_ring[tail].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+\end{lstlisting}
+
+The command flags include \texttt{E1000\_TXD\_CMD\_EOP} (end of packet) and 
+\texttt{E1000\_TXD\_CMD\_RS} (report status), which instructs the hardware to 
+set the DD bit upon completion. Finally, the driver updates the TDT register to 
+advance the tail pointer, signaling to the hardware that a new packet is ready 
+for transmission, then releases the spinlock.
+
+\subsection{Packet Reception}
+
+Reception operates interrupt-driven: when packets arrive, the hardware triggers 
+an interrupt that invokes the kernel's \texttt{e1000\_recv()} function. The 
+driver calculates the next expected descriptor position as 
+\texttt{(regs[E1000\_RDT] + 1) \% RX\_RING\_SIZE}, accounting for the E1000's 
+convention where RDT points to the last processed descriptor rather than the 
+next available one.
+
+The function then enters a loop, processing all packets with the DD status bit 
+set. For each ready packet, it calls \texttt{net\_rx()} to pass the data to 
+upper network layers:
+
+\begin{lstlisting}[language=C]
+while (rx_ring[head].status & E1000_RXD_STAT_DD) {
+  net_rx((char*)desc->addr, desc->length);
+  // ... buffer replenishment
+}
+\end{lstlisting}
+
+After processing a packet, the driver must replenish the descriptor with a 
+fresh buffer. It allocates a new kernel buffer using \texttt{kalloc()}, updates 
+the descriptor with the new buffer address, clears the status field, and 
+notifies the hardware by writing to the RDT register. This continuous buffer 
+replenishment ensures the hardware always has buffers available for incoming 
+packets. The loop processes multiple packets per interrupt, amortizing 
+interrupt overhead when traffic arrives in bursts.
+
+\subsection{UDP/IP Protocol Processing}
+
+The network stack implements a simplified UDP/IP protocol suite. The 
+\texttt{net\_rx()} function, called by the E1000 driver for each received 
+packet, processes the protocol headers:
+
+\begin{lstlisting}[language=C]
+void ip_rx(char *buf, int len) {
+  struct eth *eth = (struct eth *) buf;        // Ethernet header
+  struct ip *ip = (struct ip *)(eth + 1);      // IP header follows Ethernet
+  
+  if (ip->ip_p != IPPROTO_UDP) {
+    kfree(buf);
+    return;  // Only UDP supported
+  }
+  
+  struct udp *udp = (struct udp *)(ip + 1);    // UDP header follows IP
+  int udp_len = ntohs(udp->ulen) - sizeof(struct udp);
+  
+  if (udp_len < 0) {
+    kfree(buf);
+    return;
+  }
+  
+  int dport = ntohs(udp->dport);
+  // Demultiplex to appropriate port queue...
+}
+\end{lstlisting}
+
+The implementation maintains a global array \texttt{udp\_ports[]} where each 
+entry represents a UDP port with its own packet queue and synchronization lock. 
+Each port has an \texttt{inuse} flag indicating whether it's bound, a spinlock 
+for concurrent access protection, and head/tail pointers for a linked list of 
+queued packets. Packets are represented by \texttt{udp\_packet} structures 
+containing source IP, source port, payload length, and a copy of the payload 
+data.
+
+When a UDP packet arrives, the \texttt{ip\_rx} function extracts the 
+destination port and validates it. After acquiring the port's lock, the 
+function checks whether the port is bound---if not, the packet is dropped. To 
+prevent unbounded memory growth, the implementation enforces a maximum queue 
+depth of 16 packets per port. If the queue is full, arriving packets are 
+silently discarded.
+
+For accepted packets, the kernel allocates memory for both the packet metadata 
+structure and a copy of the payload data. This copying is necessary because the 
+original receive buffer will be recycled for future packets. The packet 
+structure is populated with source addressing information (IP and port, 
+converted from network to host byte order) and the payload is copied. The 
+packet is then appended to the port's queue using standard linked list 
+operations. Finally, the function calls \texttt{wakeup()} to notify any 
+processes sleeping on this port, releases the lock, and frees the original 
+receive buffer.
+
+\subsection{System Call Interface}
+
+User programs access the network through three system calls that provide port 
+binding, packet reception, and transmission.
+
+The \texttt{bind()} system call reserves a UDP port for exclusive use by the 
+calling process. After extracting the port number from user space and 
+validating it falls within the valid range, the kernel acquires the port's lock 
+and checks the \texttt{inuse} flag. If the port is already bound, the call 
+fails. Otherwise, the kernel marks the port as in-use, initializes the packet 
+queue as empty, and returns success. This exclusive binding model simplifies 
+port management compared to POSIX sockets, which support multiple processes 
+sharing ports through \texttt{SO\_REUSEADDR}.
+
+The \texttt{recv()} system call implements blocking packet reception with a 
+straightforward interface: the caller provides a destination port, buffers for 
+receiving the source IP and port, a data buffer, and maximum length. After 
+validating parameters and acquiring the port lock, the kernel checks if any 
+packets are queued. If the queue is empty, the process sleeps on the port using 
+xv6's \texttt{sleep()} primitive, which atomically releases the lock and blocks 
+the process. When awakened (by \texttt{wakeup()} in \texttt{ip\_rx}), the 
+kernel dequeues the oldest packet, releases the lock, and copies data to user 
+space using \texttt{copyout()}. The kernel transfers three pieces of 
+information: the packet payload, the source IP address, and the source UDP 
+port. After successful copying, both the packet structure and payload buffer 
+are freed. The system call returns the number of bytes copied, or a negative 
+value on error.
+
+The \texttt{send()} system call transmits a UDP packet to a specified 
+destination IP and port. The implementation constructs a complete Ethernet 
+frame by building headers in reverse order: UDP header, IP header, then 
+Ethernet header. Each header requires proper field initialization and byte 
+order conversion---network protocols use big-endian byte order, while RISC-V is 
+little-endian. The UDP header includes a checksum computed over a pseudo-header 
+(source/destination IPs and ports) and the payload. After constructing the 
+complete frame, the kernel copies user data into the payload section and 
+invokes \texttt{e1000\_transmit()} to queue the packet for hardware 
+transmission.
+
+This system call interface provides user programs with everything needed to 
+implement network protocols. The weight fetching client, described in 
+Chapter~\ref{chp:client-server}, uses these calls to communicate with the 
+weight server.
+
+\section{Real World}
+
+Production systems face weight management challenges at dramatically different 
+scales, with fundamentally different architectural approaches compared to our 
+xv6 implementation.
+
+Modern LLM deployment typically involves models with billions or trillions of 
+parameters. GPT-3 (175B parameters) requires roughly 350GB in FP16 format, 
+while models like GPT-4 and PaLM exceed a terabyte. These sizes far exceed the 
+memory capacity of any single machine, necessitating \textbf{distributed weight 
+storage and sharded inference}. Frameworks like DeepSpeed and Megatron-LM 
+partition model weights across dozens or hundreds of GPUs, with each GPU 
+holding only a fraction of the complete model. Inference proceeds through 
+carefully orchestrated communication: activation tensors flow between GPUs via 
+high-bandwidth interconnects like NVLink (900 GB/s) or InfiniBand (200+ Gb/s), 
+while weights remain stationary on their assigned GPUs.
+
+Production weight distribution relies on specialized \textbf{model serving 
+infrastructure} rather than simple file transfers. Systems like Hugging Face 
+Hub, AWS SageMaker, and Google Vertex AI provide centralized model repositories 
+with version control, access authentication, and optimized delivery. Models are 
+stored in standardized formats (SafeTensors, ONNX) with metadata describing 
+architecture, training hyperparameters, and licensing. Download mechanisms 
+include resumable transfers, CDN-backed distribution for popular models, and 
+delta-updates for model fine-tunes (transmitting only the changed parameters 
+relative to a base model). For large models, services offer streaming weight 
+loading---the inference server begins processing requests using early model 
+layers while later layers continue downloading in the background.
+
+The third critical difference lies in \textbf{weight quantization and 
+compression} for efficient storage and transfer. Production deployments rarely 
+use full FP32 precision. Post-training quantization techniques like GPTQ and 
+AWQ reduce weights to 4-bit or 8-bit integers, achieving 4-8x compression with 
+minimal accuracy loss. This not only reduces storage and bandwidth requirements 
+but also enables faster inference through INT8 arithmetic on specialized 
+hardware. For transfer, weights are further compressed using generic algorithms 
+(gzip, zstd) or specialized neural compression techniques. Combined, these 
+approaches can reduce a model's storage footprint by 10-20x compared to naive 
+FP32 storage. Upon arrival at the inference server, weights are decompressed 
+and, if necessary, dequantized to the format required by the computational 
+kernels.
+
+Our xv6 implementation demonstrates the fundamental pattern---network-based 
+weight fetching to overcome local storage constraints---but operates at a 
+vastly simpler scale with a single-machine, single-precision, uncompressed 
+approach. The core architectural insight remains valid: when local storage is 
+insufficient, network-based retrieval with intelligent caching provides a 
+viable solution. This pattern appears across computing domains, from diskless 
+workstations to edge devices fetching ML models, illustrating the enduring 
+relevance of network-centric system design.

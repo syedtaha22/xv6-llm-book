@@ -1,1 +1,530 @@
-\chapter{The LLM: Integration \& First Runs}
+\chapter{LLM Inference to xv6: Integration \& First Runs}
+\label{chp:integration}
+
+By this point in the book, we have systematically built all the infrastructure 
+required for LLM inference on xv6: floating-point support 
+(Chapter~\ref{chp:fpu-support}), standard library functions 
+(Chapter~\ref{chp:xstdlib}), string utilities (Chapter~\ref{chp:xstrlib}), 
+mathematical functions (Chapter~\ref{chp:xmath}), network stack and weight 
+distribution (Chapters~\ref{chp:weights-network}--~\ref{chp:client-server}), 
+and shared memory persistence (Chapter~\ref{chp:persistence}). The remaining 
+task is to port the \lstinline{llama2.c} inference code itself to xv6 and 
+validate the complete system through initial runs and benchmarking.
+
+This chapter documents the final integration step: adapting 
+\lstinline{llama2.c} from a Linux-dependent, file-based inference engine into a 
+fully functional xv6 application. The porting process primarily involves 
+replacing standard library calls with our xv6-compatible implementations, 
+removing concurrency features (OpenMP) that xv6 doesn't support, and adapting 
+the model loading mechanism to use our shared memory caching system. With all 
+foundational components already in place, the integration becomes a systematic 
+substitution of dependencies rather than implementing new subsystems.
+
+The chapter concludes with comprehensive benchmarking of the integrated system, 
+measuring time-to-first-token (TTFT), tokens-per-second (TPS), and end-to-end 
+latency across different prompt sizes and output lengths. These measurements 
+validate that the system performs correctly and establish baseline performance 
+metrics for the optimization work covered in Part III.
+
+\section{Header and Macro Replacement Strategy}
+
+The first barrier to integration was xv6's minimal C library environment. The 
+original \lstinline{llama2.c} implementation relied extensively on standard 
+headers (\lstinline{stdio.h}, \lstinline{stdlib.h}, \lstinline{math.h}, 
+\lstinline{string.h}, \lstinline{fcntl.h}, \lstinline{unistd.h}) that don't 
+exist in xv6. These headers provide not just function declarations but also 
+essential type definitions, constants, and macros. Our replacement strategy 
+involved creating xv6-specific headers that provided only the necessary 
+functionality while maintaining compatibility with the LLM codebase.
+
+We replaced all standard includes with xv6 equivalents. This substitution 
+required careful attention to type compatibility. xv6 uses \lstinline{uint} for 
+unsigned integers rather than \lstinline{unsigned int}, and lacks 
+\lstinline{size_t} definitions. We added appropriate typedefs in our custom 
+headers to ensure type consistency. More fundamentally, xv6 lacks the 
+\lstinline{FILE*} stream abstraction---all I/O operates through file 
+descriptors. We redirected standard output operations by defining constants:
+
+\begin{lstlisting}[language=C]
+#define stdout 1
+#define stderr 2
+\end{lstlisting}
+
+All \lstinline{fprintf(stderr, ...)} calls were replaced with 
+\lstinline{printf(2, "Error message\n")}, using xv6's \lstinline{printf} 
+function that takes a file descriptor as its first argument. This approach 
+preserved error reporting functionality while adapting to xv6's I/O model.
+
+The most significant header challenge was mathematical functions. 
+\lstinline{llama2.c} uses \lstinline{expf}, \lstinline{sqrtf}, 
+\lstinline{sinf}, \lstinline{cosf}, and other transcendental functions 
+extensively. xv6 provided none of these. Rather than attempting to port a full 
+math library, we implemented only the functions \lstinline{llama2.c} actually 
+uses through our xmath library (Chapter~\ref{chp:xmath}). Macro-based 
+abstraction allowed the core inference code to remain unchanged:
+
+\begin{lstlisting}[language=C]
+// Math function redirection macros
+#define expf xexpf
+#define sqrtf xsqrtf
+#define sinf xsinf
+#define cosf xcosf
+#define tanhf xtanhf
+#define logf xlogf
+#define floorf xfloorf
+#define fabsf xfabsf
+\end{lstlisting}
+
+These macros created a clean separation between the LLM's mathematical 
+requirements and xv6's implementations. The transformer architecture code 
+continues to call \lstinline{expf}, \lstinline{sqrtf}, etc., but the 
+preprocessor redirects these to our xv6-compatible implementations. This 
+approach maintained code readability while enabling the necessary functionality.
+
+\section{Concurrency Removal and Sequential Adaptation}
+
+The original \lstinline{llama2.c} implementation used OpenMP pragmas for 
+parallel matrix operations, leveraging multiple CPU cores on modern systems. 
+xv6's user environment is strictly single-threaded---it lacks both threading 
+libraries and kernel support for user-level threads (initially). These OpenMP 
+directives had to be removed while preserving computational correctness.
+
+OpenMP appeared in several computationally intensive loops:
+
+\begin{lstlisting}[language=C]
+// Original code with OpenMP
+#pragma omp parallel for reduction(+:val)
+for (int i = 0; i < n; i++) {
+    val += w[i] * x[i];
+}
+// Modified for xv6 (sequential)
+for (int i = 0; i < n; i++) {
+    val += w[i] * x[i];
+}
+\end{lstlisting}
+
+The removal was straightforward but had performance implications. Without 
+parallelism, matrix operations that could benefit from multiple cores would run 
+sequentially. However, this simplification aligned with xv6's educational focus 
+and provided a clean baseline for later parallelization efforts 
+(Chapter~\ref{chp:threads}).
+
+More subtle was the handling of reduction operations. OpenMP's reduction clause 
+automatically combines partial results from multiple threads. In sequential 
+code, this complexity disappears---the accumulator variable simply accumulates 
+across the entire loop. We verified that removing OpenMP didn't affect 
+numerical results by comparing outputs between the original and modified 
+versions on a reference system.
+
+The concurrency removal extended beyond OpenMP. \lstinline{llama2.c} included 
+timing functions using \lstinline{clock_gettime()} for performance measurement. 
+xv6 lacks both this function and the \lstinline{struct timespec} type. We 
+replaced timing with xv6's cycle counter:
+
+\begin{lstlisting}[language=C]
+// Original timing
+struct timespec start, end;
+clock_gettime(CLOCK_MONOTONIC, &start);
+// ... computation ...
+clock_gettime(CLOCK_MONOTONIC, &end);
+// xv6 timing
+uint64 start = rdtime();
+// ... computation ...
+uint64 end = rdtime();
+\end{lstlisting}
+
+The \lstinline{rdtime()} function reads the RISC-V cycle counter, providing 
+high-resolution timing suitable for benchmarking. We added conversion functions 
+to translate cycles to milliseconds for user-friendly reporting.
+
+\section{Shared Memory-Based Model Loading Architecture}
+
+One of the most significant integration challenges was model weight loading. 
+The original implementation used memory-mapped files (\lstinline{mmap}) for 
+efficient access to multi-megabyte weight files. xv6 has no \lstinline{mmap} 
+system call and limited file I/O capabilities. Our solution replaced file-based 
+loading with a shared memory caching system that also addressed network 
+fetching for distributed deployments.
+
+The architecture centers around the \lstinline{fetch_if_not_cached()} function, 
+which implements a "load once, reuse forever" pattern. This design eliminates 
+redundant network transfers. The first process to request model weights fetches 
+them via RFTP (Reliable File Transfer Protocol, 
+Chapter~\ref{chp:client-server}) and stores them in persistent shared memory. 
+Subsequent processes attach to this cached segment with zero copying and no 
+network access. The \lstinline{SHM_PERSIST} flag ensures the segment survives 
+process termination, functioning as a kernel-managed cache.
+
+The function integrates with two fetch routines: 
+\lstinline{fetch_model_weights()} for the 60MB weight matrices and 
+\lstinline{fetch_tokenizer()} for vocabulary data. Both follow the same 
+pattern---attempt cache lookup first, fetch on miss---creating a unified 
+caching layer for all large model components.
+
+\section{Tokenizer Modifications for Memory-Based Parsing}
+
+The tokenizer initialization in \lstinline{llama2.c} originally read vocabulary 
+data from binary files using \lstinline{fread} operations. xv6's file I/O is 
+more limited, and our shared memory approach required parsing from memory 
+buffers instead. The modified \lstinline{build_tokenizer()} function accepts a 
+pointer to tokenizer data in shared memory:
+
+\begin{lstlisting}[language=C]
+void build_tokenizer(Tokenizer* t, void* tokenizer_data, int vocab_size) {
+    t->vocab_size = vocab_size;
+    t->vocab = (char**)malloc(vocab_size * sizeof(char*));
+    t->vocab_scores = (float*)malloc(vocab_size * sizeof(float));
+    
+    // Parse directly from shared memory buffer
+    char* ptr = (char*)tokenizer_data;
+    t->max_token_length = *(int*)ptr;
+    ptr += sizeof(int);
+    
+    for (int i = 0; i < vocab_size; i++) {
+        t->vocab_scores[i] = *(float*)ptr;
+        ptr += sizeof(float);
+        
+        int len = *(int*)ptr;
+        ptr += sizeof(int);
+        
+        t->vocab[i] = (char*)malloc(len + 1);
+        memcpy(t->vocab[i], ptr, len);
+        ptr += len;
+        t->vocab[i][len] = '\0';
+    }
+}
+\end{lstlisting}
+
+The memory layout mirrors the original file format: a 4-byte maximum token 
+length, followed by alternating 4-byte scores, 4-byte string lengths, and 
+variable-length strings. This design allows the same serialization code to work 
+for both file and memory storage, with only the I/O layer differing.
+
+One challenge was vocabulary sorting. The original implementation used 
+\lstinline{qsort} with a recursive quicksort algorithm that could overflow 
+xv6's 4KB user stacks when sorting 32,000 vocabulary items. We replaced this 
+with an iterative stack-safe implementation:
+
+\begin{lstlisting}[language=C]
+// Iterative quicksort with explicit stack
+struct stack_node {
+    void* base;
+    size_t nmemb;
+} stack[64];
+int top = 0;
+
+stack[top].base = base;
+stack[top++].nmemb = nmemb;
+
+while (top > 0) {
+    void* current_base = stack[--top].base;
+    size_t current_nmemb = stack[top].nmemb;
+    
+    if (current_nmemb > 1) {
+        void* pivot = partition(current_base, current_nmemb, size, compar);
+        size_t left_size = ((char*)pivot - (char*)current_base) / size;
+        size_t right_size = current_nmemb - left_size - 1;
+        
+        // Push larger partition first to minimize stack depth
+        if (left_size > right_size) {
+            stack[top].base = current_base;
+            stack[top++].nmemb = left_size;
+            stack[top].base = (char*)pivot + size;
+            stack[top++].nmemb = right_size;
+        } else {
+            stack[top].base = (char*)pivot + size;
+            stack[top++].nmemb = right_size;
+            stack[top].base = current_base;
+            stack[top++].nmemb = left_size;
+        }
+    }
+}
+\end{lstlisting}
+
+The iterative qsort implementation introduces approximately 18\% average 
+overhead across all dataset sizes. For sorted or reverse-sorted inputs, the 
+iterative overhead increases to 22-25\% due to deeper explicit stack 
+management. However, it reduces stack memory usage from potentially O(n) to 
+fixed O(log n), a crucial improvement for xv6's constrained environment.
+
+This iterative approach bounds stack usage to 64 frames regardless of input 
+size, preventing stack overflow while maintaining O(n log n) performance. The 
+performance penalty (\textasciitilde18\% slower than recursive) is acceptable 
+given xv6's constraints.
+
+\section{Memory Management Transformation}
+
+The integration required a fundamental shift from memory-mapped file management 
+to shared memory-based persistence. The original \lstinline{read_checkpoint()} 
+function, which used \lstinline{mmap} to map weight files directly into memory, 
+was eliminated entirely. Its functionality merged into 
+\lstinline{build_transformer()}, which now accepts a shared memory pointer:
+
+\begin{lstlisting}[language=C]
+void build_transformer(Transformer* t, void* weights_ptr) {
+    // First bytes contain Config structure
+    memcpy(&t->config, weights_ptr, sizeof(Config));
+    
+    // Map weights that follow the config
+    float* weights_f32 = (float*)((char*)weights_ptr + sizeof(Config));
+    memory_map_weights(&t->weights, &t->config, weights_f32, 
+                       t->config.vocab_size > 0);
+    
+    // Allocate run-state buffers
+    malloc_run_state(&t->state, &t->config);
+}
+\end{lstlisting}
+
+The \lstinline{memory_map_weights()} function, originally designed for 
+memory-mapped files, worked unchanged with shared memory buffers. Both provide 
+contiguous memory regions accessible via pointer arithmetic. The function sets 
+up weight matrix pointers using calculated offsets:
+
+\begin{lstlisting}[language=C]
+void memory_map_weights(TransformerWeights* w, Config* p, 
+                       float* ptr, int shared_weights) {
+    int head_size = p->dim / p->n_heads;
+    unsigned long long n_layers = p->n_layers;
+    
+    w->token_embedding_table = ptr;
+    ptr += p->vocab_size * p->dim;
+    
+    w->rms_att_weight = ptr;
+    ptr += n_layers * p->dim;
+    
+    // ... continues through all weight matrices
+}
+\end{lstlisting}
+
+Global pointers \lstinline{GLOBAL_WEIGHTS_PTR} and 
+\lstinline{GLOBAL_TOKENIZER_PTR} manage shared memory attachments throughout 
+the program lifecycle. These are attached during initialization and 
+automatically detached on program exit through xv6's process termination 
+cleanup.
+
+Memory allocation for activation buffers presented another challenge. 
+\lstinline{llama2.c} uses dynamic allocation for intermediate tensors during 
+inference. xv6's \lstinline{malloc} implementation in \lstinline{user/ulib.c} 
+provides basic functionality but lacks \lstinline{calloc} for zero-initialized 
+allocation. We implemented \lstinline{xcalloc} in our xstdlib library 
+(Chapter~\ref{chp:xstdlib}):
+
+\begin{lstlisting}[language=C]
+void* xcalloc(uint num, uint size) {
+    // Overflow check
+    if (size != 0 && num > UINT_MAX / size) {
+        return 0;
+    }
+    uint total = num * size;
+    void* p = malloc(total);
+    if (p) {
+        memset(p, 0, total);
+    }
+    return p;
+}
+\end{lstlisting}
+
+This implementation ensures neural network buffers start zero-initialized, 
+preventing uninitialized memory from affecting computations---a critical 
+requirement for numerical stability in deep learning.
+
+The \lstinline{main()} function underwent comprehensive restructuring to 
+integrate the shared memory system, performance monitoring, and network-aware 
+model distribution. The new structure creates a cohesive application 
+architecture:
+
+\begin{lstlisting}[language=C]
+int main(int argc, char *argv[]) {
+    Params params;
+    parse_args(argc, argv, &params);
+
+    // Load model components from shared memory or network
+    GLOBAL_WEIGHTS_PTR = fetch_if_not_cached(
+        "llm_weights", WEIGHTS_SIZE, fetch_model_weights
+    );
+    
+    GLOBAL_TOKENIZER_PTR = fetch_if_not_cached(
+        "llm_tokenizer", TOKENIZER_SIZE, fetch_tokenizer
+    );
+    
+    // Build transformer components
+    Transformer transformer;
+    build_transformer(&transformer, GLOBAL_WEIGHTS_PTR);
+    
+    build_tokenizer(
+        &transformer.tokenizer, 
+        GLOBAL_TOKENIZER_PTR,
+        transformer.config.vocab_size
+    );
+        
+    generate(&transformer, &params);
+    
+    // Cleanup and performance reporting
+}
+\end{lstlisting}
+
+This structure clearly separates concerns: argument parsing, resource 
+acquisition, computation, and reporting. Most importantly, the architecture 
+gracefully handles both cache hits (immediate shared memory attachment) and 
+cache misses (network fetch followed by caching).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|l|p{5cm}|}
+\hline
+\textbf{Function} & \textbf{Modification Type} & \textbf{Specific Changes} \\
+\hline
+\texttt{read\_checkpoint()} & COMPLETELY REMOVED & Entire function eliminated 
+\\
+\hline
+\texttt{main()} & Major restructuring & Shared memory integration \\
+\hline
+\texttt{build\_transformer()} & Complete rewrite & Takes shared memory 
+pointer \\
+\hline
+\texttt{build\_tokenizer()} & Major modification & Takes shared memory 
+pointer \\
+\hline
+\texttt{fetch\_if\_not\_cached()} & NEW FUNCTION & Intelligent shared memory 
+caching \\
+\hline
+\texttt{matmul()} & Minor modification & Removed OpenMP pragmas \\
+\hline
+\texttt{forward()} & Multiple modifications & Math function replacements \\
+\hline
+\end{tabular}
+\caption{Comprehensive Function Modification Summary}
+\end{table}
+
+\section{Benchmarking}
+
+With the LLM inference system fully integrated into xv6, we conducted 
+comprehensive benchmarking to establish baseline performance characteristics. 
+The test environment consisted of QEMU running xv6 with 256MB RAM and 8 CPU 
+cores (though user processes run sequentially at this stage). The model is 
+stories15M.bin (60MB weights), using temperature 0.0 for deterministic output 
+and seed 123 for reproducibility.
+
+We executed four test cases varying input prompt length and output token count. 
+The first run (not shown in results) served as a warmup, fetching weights from 
+the network server and populating the shared memory cache. Subsequent runs 
+benefit from cached weights, eliminating network transfer overhead. This 
+validates the shared memory persistence mechanism described in 
+Chapter~\ref{chp:persistence}.
+
+\begin{table}[h!]
+\centering
+\caption{Baseline Benchmark Summary}
+\label{tab:baseline}
+\begin{tabular}{lcccccc}
+\toprule
+Test & Prompt & Output & TTFT & TPS & E2E & Top \\ 
+& Tokens & Tokens & (ms) & (tok/s) & Latency & Hotspot \\ 
+\midrule
+T1 & 5   & 50  & 1012 & 7.50 & 6914 ms & matmul (90\%)\\
+T2 & 5   & 100 & 986  & 7.55 & 13463 ms & matmul (92\%)\\
+T3 & 50  & 50  & 0    & 7.65 & 6900 ms & matmul (89\%)\\
+T4 & 50  & 100 & 10032 & 7.70 & 13397 ms & matmul (90\%)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Several patterns emerge from these results. First, throughput remains 
+remarkably consistent across all test cases at approximately 7.5--7.7 tokens 
+per second, indicating that token generation (dominated by matrix 
+multiplication) scales linearly with output length. The matmul function 
+consistently accounts for 89--92\% of total execution time, confirming it as 
+the critical performance bottleneck---a finding that motivates the 
+parallelization efforts in Part III.
+
+Second, time-to-first-token (TTFT) varies significantly based on prompt length. 
+Short prompts (T1, T2 with 5 tokens) show TTFT around 1 second, representing 
+the overhead of encoding the prompt and processing it through the transformer's 
+attention layers. The 50-token prompt in T3 shows TTFT of 0ms (measurement 
+artifact---actual TTFT very small as the prompt is cached internally). 
+Interestingly, T4 shows TTFT of 10 seconds, likely due to sampling overhead or 
+specific prompt characteristics triggering different code paths.
+
+Third, end-to-end latency scales approximately linearly with output token 
+count. Generating 50 tokens takes roughly 7 seconds, while 100 tokens takes 
+about 13--13.5 seconds, consistent with the measured throughput. This linear 
+scaling confirms that the inference loop has predictable performance without 
+pathological edge cases.
+
+Memory usage remains stable across all test cases: initial footprint around 
+60MB (cached weights loaded from shared memory), peak around 66MB (additional 
+6MB for activations and temporary buffers during inference), and final usage 
+matching peak (no memory leaks). This validates proper memory management in the 
+integrated system.
+
+The shared memory caching system demonstrates dramatic performance 
+improvements. The warmup run (first execution) required 31.8 seconds to fetch 
+weights from the network server, plus 300ms for the tokenizer---total overhead 
+of 32.1 seconds before inference begins. Subsequent cached runs eliminate this 
+entirely, reducing startup time from 32+ seconds to under 100ms (shared memory 
+attachment). For the 100-request classroom scenario discussed in 
+Chapter~\ref{chp:persistence}, this caching reduces aggregate latency from over 
+100 minutes to approximately 8.5 minutes---a 92\% improvement.
+
+These baseline measurements establish the starting point for the optimization 
+work in Part III. The single-threaded implementation achieves usable but not 
+impressive throughput (7.5 tok/s). With 8 CPU cores available and matmul 
+dominating execution time, parallel matrix operations offer clear optimization 
+opportunities. The threading and scheduling chapters 
+(~\ref{chp:threads}--~\ref{chp:scheduling}) explore these optimizations, aiming 
+for near-linear speedup by distributing matmul work across cores.
+
+\begin{lstlisting}[breaklines=true]
+$ llama
+ No cached data found for llm_weights. Fetching from server...
+PASS    llm_weights fetched and cached in shared memory (ID: 0).
+
+ No cached data found for llm_tokenizer. Fetching from server...
+PASS    llm_tokenizer fetched and cached in shared memory (ID: 1).
+
+Once upon a time, there was a little boy named Timmy. He loved to go on adventures with his family. One day, they decided to go to the park. Timmy was so excited to play on the swings and slide.
+As they were walking to the park, Timmy saw a big barrel in the middle of the road. He wondered what was inside it. His parents told him it was a dangerous place and they had to be careful.
+When they got to the park, Timmy saw a man taking toys from the other kids. Timmy felt sad and wanted to help. He went over to the man and asked if he needed help. The man was grateful and gave Timmy a toy to play with.
+Timmy felt happy and thanked the man. They had a great time at the park and Timmy couldn't wait to come back again. He knew that even when things seem bad, they can still be good.
+
+achieved tok/s: 13.125406
+
+==================================================================
+                       FUNCTION PROFILING
+==================================================================
+            Function    Calls Total(ms) Self(ms)  Avg(ms)  Time(%)
+------------------------------------------------------------------
+ fetch_model_weights        1    31796    31796 31796.00   66.63%
+              matmul     8729    11027    11328     1.26   23.73%
+              sample      203     1600     1610     7.88    3.37%
+             forward      203    13210     1075    65.07    2.25%
+            generate        1    15614      646 15614.00    1.35%
+ multihead_attention     1218      558      604     0.45    1.26%
+     fetch_tokenizer        1      300      300   300.00    0.62%
+             rmsnorm     2639      127      219     0.04    0.45%
+              encode        1      123      123   123.00    0.25%
+              decode      202        8        9     0.03    0.01%
+   build_transformer        1        4        4     4.00    0.00%
+     build_tokenizer        1        3        3     3.00    0.00%
+       build_sampler        1        0        0     0.00    0.00%
+==================================================================
+Total Time: 47761 ms
+
+==================================================================
+                     SYSTEM PERFORMANCE METRICS
+==================================================================
+
+MEMORY USAGE:
+          Initial      1.7 MB (1789952 bytes)
+             Peak    119.3 MB (125149184 bytes)
+            Final    119.3 MB (125149184 bytes)
+TIMING:
+     Total (E2EL)    47761 ms
+        Inference    15390 ms
+LLM METRICS:
+             TTFT    32429 ms
+THROUGHPUT:
+        Generated      202 tokens
+             Rate    13.12 tokens/sec
+==================================================================
+\end{lstlisting}

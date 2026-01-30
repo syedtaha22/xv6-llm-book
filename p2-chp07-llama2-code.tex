@@ -1,1 +1,509 @@
+% p2-chp07-llama2-code.tex
 \chapter{\texttt{llama2.c}: Code analysis}
+\label{chp:llama2-code}
+
+The \texttt{llama2.c} implementation represents a remarkable feat of software 
+minimalism: approximately 700 lines of C code that implement the complete 
+Llama2 inference pipeline. This chapter provides a comprehensive analysis of 
+this codebase, examining its concrete implementation strategies, memory layout 
+decisions, and optimization patterns. While 
+Chapter~\ref{chp:llama2-architecture} covered the high-level transformer 
+architecture, this chapter focuses on how that architecture is realized in 
+code, providing the implementation-level understanding needed for porting to 
+xv6.
+
+The \texttt{llama2.c} codebase follows a clean, linear organization that 
+mirrors the inference workflow: tokenization, transformer processing, and 
+sampling. Unlike production ML frameworks that involve complex abstractions, 
+dynamic graphs, and automatic differentiation, this implementation uses static, 
+pre-allocated buffers and straightforward procedural code. This simplicity 
+makes it an ideal candidate for xv6 integration but also reveals the specific 
+computational requirements that our operating system must support.
+
+\section{High-Level Code Organization}
+The \texttt{llama2.c} codebase is organized around three principal components 
+that execute sequentially during inference: the tokenizer, the transformer, and 
+the sampler. This organization reflects the standard NLP pipeline where text is 
+converted to tokens, processed through the model, and converted back to text.
+
+The \textbf{Tokenizer} handles the conversion between text and numerical token 
+IDs. It loads a vocabulary from a binary file that maps between tokens (words 
+or subwords) and integer IDs. The implementation uses Byte Pair Encoding (BPE), 
+a compression algorithm that breaks words into subword units, allowing the 
+model to handle a large vocabulary while managing out-of-vocabulary words 
+gracefully. The BPE algorithm is optimized for inference with pre-computed 
+merges stored in the vocabulary file and uses a max heap for efficient merge 
+operations.
+
+\textbf{The Transformer} (\texttt{Transformer} struct and related functions) is 
+the computational core. It loads model weights from a binary checkpoint file 
+(e.g., \texttt{stories15M.bin}) and applies the transformer architecture layer 
+by layer. The transformer maintains several key data structures: weights for 
+each layer (attention projections, feed-forward networks, normalization 
+parameters), buffers for intermediate activations, and configuration parameters 
+(dimension sizes, layer counts, vocabulary size).
+
+\begin{lstlisting}[language=C]
+typedef struct {
+    int dim;              // transformer dimension
+    int hidden_dim;       // for ffn layers
+    int n_layers;         // number of layers
+    int n_heads;          // number of query heads
+    int n_kv_heads;       // number of key/value heads
+    int vocab_size;       // vocabulary size
+    int seq_len;          // max sequence length
+} Config;
+
+typedef struct {
+    float* token_embedding_table;    // (vocab_size, dim)
+    float* rms_att_weight;           // (layer, dim)
+    float* rms_ffn_weight;           // (layer, dim)
+    float* wq;                       // (layer, dim, n_heads * head_size)
+    float* wk;                       // (layer, dim, n_kv_heads * head_size)
+    float* wv;                       // (layer, dim, n_kv_heads * head_size)
+    float* wo;                       // (layer, n_heads * head_size, dim)
+    float* w1;                       // (layer, hidden_dim, dim)
+    float* w2;                       // (layer, dim, hidden_dim)
+    float* w3;                       // (layer, hidden_dim, dim)
+    float* rms_final_weight;         // (dim,)
+    float* wcls;                     // classifier weights
+} TransformerWeights;
+
+typedef struct {
+    Config config;
+    TransformerWeights weights;
+    RunState state;
+    int fd;
+    float* data;
+    ssize_t file_size;
+} Transformer;
+\end{lstlisting}
+
+The forward pass through the transformer follows the standard Llama2 
+architecture: token embeddings, multiple transformer blocks (each with 
+attention and feed-forward components), and a final output projection.
+
+\textbf{The Sampler} (\texttt{Sampler} struct and related functions) converts 
+the transformer's output logits into the next token prediction. It implements 
+several sampling strategies: \texttt{argmax} (always choose the 
+highest-probability token), multinomial sampling (choose randomly weighted by 
+probability), and top-p (nucleus) sampling (choose from the smallest set of 
+tokens whose cumulative probability exceeds a threshold). The sampler includes 
+temperature scaling to control the randomness of predictions---higher 
+temperatures produce more diverse but potentially less coherent outputs.
+
+These three components interact through a clean interface. The main inference 
+loop in \texttt{generate()} function:
+\begin{enumerate}
+    \item Tokenizes input text using the tokenizer
+    \item Processes tokens through the transformer one position at a time 
+(auto-regressively)
+    \item Samples the next token using the sampler
+    \item Appends the token to the sequence and repeats until the end condition
+\end{enumerate}
+
+This modular organization with clear boundaries between components simplified 
+our porting effort. We could test and integrate each component independently, 
+ensuring that tokenization worked before worrying about transformer 
+computation, and that basic transformer operations worked before implementing 
+sophisticated sampling strategies.
+
+\section{Memory Management Patterns in Practice}
+Memory management in \texttt{llama2.c} follows a straightforward but carefully 
+designed pattern that balances simplicity with efficiency. The code uses three 
+primary allocation strategies: static allocation for small fixed-size 
+structures, heap allocation for large variable-sized buffers, and stack 
+allocation for temporary computation.
+
+\textbf{Weight Storage Strategy:} Transformer weights are loaded into a single 
+contiguous buffer allocated with \texttt{malloc()}. This buffer contains all 
+parameters for all layers concatenated together. Offsets within this buffer are 
+calculated based on the model configuration using pointer arithmetic:
+
+\begin{lstlisting}[language=C]
+// During weight loading
+float* weights = malloc(weight_size * sizeof(float));
+fread(weights, sizeof(float), weight_size, file);
+
+// Setting pointers to appropriate offsets
+transformer->token_embedding_table = weights + offset_embed;
+transformer->wq = weights + offset_wq;
+// ... etc.
+\end{lstlisting}
+
+This contiguous allocation has several advantages: it minimizes memory 
+fragmentation, allows efficient loading from disk (a single \texttt{fread()} 
+call), and can potentially improve cache locality if weights are accessed in 
+loading order. For xv6, this required ensuring \texttt{malloc()} could handle 
+these potentially large allocations (tens to hundreds of megabytes for larger 
+models).
+
+\textbf{Activation Buffer Management:} Intermediate activations (the working 
+memory during inference) are allocated as part of the \texttt{RunState} 
+structure:
+
+\begin{lstlisting}[language=C]
+typedef struct {
+    float *x;            // activation at current time stamp (dim,)
+    float *xb;           // inside a residual branch (dim,)
+    float *xb2;          // additional buffer (dim,)
+    float *hb;           // hidden dimension in ffn (hidden_dim,)
+    float *hb2;          // hidden dimension in ffn (hidden_dim,)
+    float *q;            // query (dim,)
+    float *k;            // key (dim,)
+    float *v;            // value (dim,)
+    float *att;          // scores/attention values (n_heads, seq_len)
+    float *logits;       // output logits (vocab_size,)
+    float* key_cache;    // (layer, seq_len, kv_dim)
+    float* value_cache;  // (layer, seq_len, kv_dim)
+} RunState;
+\end{lstlisting}
+
+These buffers are sized based on the model's configuration (sequence length, 
+hidden dimension) and are allocated once at initialization, then reused for 
+each token position. This reuse avoids repeated allocation/deallocation 
+overhead during the sequential generation of tokens.
+
+A key insight from analyzing the memory patterns is that \texttt{llama2.c} uses 
+a "pre-allocation" strategy: all memory needed for the worst-case scenario 
+(maximum sequence length) is allocated upfront. This simplifies the 
+implementation (no dynamic resizing) but requires knowing the maximum sequence 
+length in advance.
+
+\textbf{Multi-Head Attention Buffer Pattern:} Instead of allocating separate 
+buffers for each attention head, the implementation uses a single large buffer 
+and computes offsets for each head:
+
+\begin{lstlisting}[language=C]
+// In attention computation
+int head_size = dim / n_heads;
+for (int h = 0; h < n_heads; h++) {
+    float* q_head = q + h * head_size;
+    float* att_head = att + h * seq_len;
+    // Compute attention for this head
+}
+\end{lstlisting}
+
+This reduces allocation overhead and can improve cache locality if heads are 
+processed sequentially. However, it requires careful indexing arithmetic to 
+avoid errors. This pattern of computing offsets within larger buffers appears 
+throughout the codebase, minimizing allocation calls but placing responsibility 
+on the programmer to manage offsets correctly.
+
+\section{Computational Hotspots and Bottlenecks}
+Profiling \texttt{llama2.c} on Ubuntu 22.04 using the Linux \texttt{perf} tool 
+revealed clear computational hotspots that guided our optimization efforts for 
+xv6. The profiling data identified the functions consuming the majority of 
+execution time.
+
+The undisputed leader is matrix multiplication (\texttt{matmul()} function), 
+accounting for over 95\% of total execution time across different model 
+sizes---95.71\% for stories15M, 97.26\% for stories42M, and 98.50\% for 
+stories110M. This overwhelming dominance aligns with the theoretical 
+understanding of transformers as being dominated by linear algebra operations. 
+The \texttt{matmul} implementation is a straightforward two-nested loop:
+
+\begin{lstlisting}[language=C]
+// W (d,n) @ x (n,) -> xout (d,)
+void matmul(float* xout, float* x, float* w, int n, int d) {
+    int i;
+    #pragma omp parallel for private(i)
+    for (i = 0; i < d; i++) {
+        float val = 0.0f;
+        for (int j = 0; j < n; j++) {
+            val += w[i * n + j] * x[j];
+        }
+        xout[i] = val;
+    }
+}
+\end{lstlisting}
+
+This is an $O(nd)$ operation for projecting a vector through a matrix. The 
+implementation uses OpenMP parallelization (\texttt{\#pragma omp parallel for}) 
+to distribute the outer loop across available CPU cores, though it lacks SIMD 
+instructions or cache-blocking techniques found in production libraries like 
+BLAS. The simplicity of the core algorithm makes it understandable and 
+portable. For xv6, the critical requirement was efficient floating-point 
+operations, which our FPU implementation provided.
+
+The remaining execution time is distributed across several operations. The 
+\texttt{forward()} function, which orchestrates the layer-by-layer computation, 
+accounts for 1-2\% of time. The \texttt{softmax} operation (0.11-0.48\%) and 
+\texttt{expf()} (0.12-0.64\%) are called frequently during attention 
+computation. While their individual percentages appear small, these functions 
+are invoked millions of times per inference.
+
+Normalization operations (RMSNorm) account for a small but consistent portion 
+of execution time (0.03-0.07\%), requiring mean computation and square roots:
+
+\begin{lstlisting}[language=C]
+void rmsnorm(float* o, float* x, float* weight, int size) {
+    // calculate sum of squares
+    float ss = 0.0f;
+    for (int j = 0; j < size; j++) {
+        ss += x[j] * x[j];
+    }
+    ss /= size;
+    ss += 1e-5f;
+    ss = 1.0f / sqrtf(ss);
+    // normalize and scale
+    for (int j = 0; j < size; j++) {
+        o[j] = weight[j] * (ss * x[j]);
+    }
+}
+\end{lstlisting}
+
+The \texttt{sqrtf()} computation occurs once per normalization operation, which 
+happens multiple times per layer (at least twice---before attention and before 
+the feed-forward network). While the profiling percentage is low, hardware 
+acceleration via the RISC-V \texttt{fsqrt.s} instruction provided a 
+straightforward optimization.
+
+Beyond these mathematical functions, memory access patterns emerged as a 
+critical bottleneck. Cache miss rates exceeded 35\% even for small models, 
+indicating that memory bandwidth, not compute throughput, was the limiting 
+factor. This insight informed our xv6 memory subsystem design: we prioritized 
+contiguous allocations and considered future optimizations like prefetching.
+
+Interestingly, tokenization and sampling---while conceptually 
+important---accounted for less than 2\% of total execution time. This allowed 
+us to defer optimization of these components in favor of focusing on the 
+transformer computational core.
+
+\section{Benchmark Results}
+
+To quantify the performance characteristics of \texttt{llama2.c}, we conducted 
+systematic benchmarking across three model sizes: stories15M (15 million 
+parameters), stories42M (42 million parameters), and stories110M (110 million 
+parameters). These measurements provide concrete data on execution time, 
+computational intensity, and memory access patterns.
+
+Table~\ref{tab:benchmark_summary} summarizes the key performance metrics. 
+Tokens Per Second (TPS) shows inference throughput, decreasing significantly 
+with model size due to increased computational requirements. The 15M model 
+achieves 61.9 tokens/second, while the 110M model drops to 8.0 
+tokens/second---nearly an 8x slowdown for a model with 7.3x more parameters.
+
+\begin{table}[h!]
+\centering
+\renewcommand{\arraystretch}{1.3}
+\caption{Benchmark Summary of Llama2.c Inference Performance}
+\label{tab:benchmark_summary}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Model} & \textbf{TPS} & \textbf{IPC} & \textbf{CMR (\%)} & \textbf{CREF ($10^6$)} \\
+\hline
+\texttt{stories15M}  & 61.90 & 1.69 & 36.86 & 137.65 \\
+\texttt{stories42M}  & 21.23 & 1.55 & 42.66 & 419.11 \\
+\texttt{stories110M} & 8.02  & 1.53 & 37.66 & 1634.26 \\
+\hline
+\end{tabular}
+\end{table}
+
+Instructions Per Cycle (IPC) remains relatively constant around 1.5-1.7 across 
+all model sizes, indicating that the workload maintains similar 
+instruction-level characteristics regardless of model size. This consistency 
+suggests that the bottleneck is not instruction dispatch or execution unit 
+saturation, but rather memory bandwidth.
+
+Cache Miss Rate (CMR) reveals substantial cache pressure across all models. The 
+42M model exhibits the highest miss rate at 42.66\%, while the 15M and 110M 
+models show 36.86\% and 37.66\% respectively. These high miss rates confirm 
+that memory access, not computation, is the primary performance limiter. Cache 
+References (CREF) grow dramatically with model size: from 137.65 million for 
+the 15M model to 1.63 billion for the 110M model, reflecting the increased 
+working set size.
+
+The memory-bound nature of these workloads has important implications for xv6 
+integration. Even with efficient FPU operations, performance will ultimately be 
+limited by memory bandwidth and cache capacity. This justified our focus on 
+memory allocator improvements and contiguous weight storage to maximize cache 
+efficiency.
+
+\section{Mathematical Function Usage Analysis}
+A detailed examination of mathematical function usage in \texttt{llama2.c} 
+reveals not just which functions are needed, but how they're used---information 
+critical for implementing them correctly in xv6.
+
+The exponential function (\texttt{expf()}) appears primarily in two contexts: 
+softmax for attention and the SwiGLU activation function. In softmax, it 
+computes \texttt{expf(x[i] - max\_val)}, where \texttt{max\_val} is the maximum 
+element in the array. Since any element \texttt{x[i]} is less than or equal to 
+the maximum, \texttt{x[i] - max\_val} $\leq$ 0, meaning \texttt{expf()} 
+receives non-positive arguments (zero or negative). In the SwiGLU activation, 
+the code computes the sigmoid function as \texttt{1.0f / (1.0f + expf(-val))}. 
+Here, \texttt{val} is the pre-activation value, which can be any real number, 
+so \texttt{-val} passed to \texttt{expf()} can also be any real number. 
+Together, these uses require \texttt{expf()} to handle the full range of 
+floating-point inputs, though softmax exclusively provides non-positive 
+arguments.
+
+The square root function (\texttt{sqrtf()}) appears in RMS normalization and 
+attention scaling. In both cases, it's applied to strictly positive values 
+(sums of squares plus a small epsilon), so we don't need to handle negative 
+inputs. The precision requirement is moderate: errors in normalization affect 
+output quality but don't cause numerical instability.
+
+Trigonometric functions (\texttt{sinf()}, \texttt{cosf()}) implement rotary 
+positional embeddings (RoPE). The actual code computes these values on-the-fly 
+for each position:
+
+\begin{lstlisting}[language=C]
+for (int i = 0; i < dim; i+=2) {
+    int head_dim = i % head_size;
+    float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
+    float val = pos * freq;
+    float fcr = cosf(val);  // rotation cosine
+    float fci = sinf(val);  // rotation sine
+    // Apply rotation to query/key vectors
+    float v0 = vec[i];
+    float v1 = vec[i+1];
+    vec[i]   = v0 * fcr - v1 * fci;
+    vec[i+1] = v0 * fci + v1 * fcr;
+}
+\end{lstlisting}
+
+The arguments to \texttt{sinf()} and \texttt{cosf()} are \texttt{val = pos * 
+freq}, where \texttt{pos} is the token position (0 to \texttt{seq\_len}-1) and 
+\texttt{freq} decreases exponentially with \texttt{head\_dim}. For small models 
+with \texttt{seq\_len} = 512, the maximum argument is around 512 radians 
+($\sim$81 full rotations), which requires proper range reduction in the 
+trigonometric implementations. The standard C library functions handle this 
+internally. Our xv6 implementations needed similar range reduction to maintain 
+accuracy for large positions.
+
+The power function (\texttt{powf()}) appears in computing the frequency terms 
+for RoPE. It's used as \texttt{powf(10000.0f, head\_dim / (float)head\_size)} 
+where the exponent \texttt{head\_dim / head\_size} ranges from 0 to just under 
+1 (since \texttt{head\_dim} goes from 0 to \texttt{head\_size}-1). This is the 
+ONLY use of \texttt{powf()} in the entire codebase. The specific usage pattern 
+(fixed base of 10000.0f, exponent in [0,1)) could allow a specialized 
+implementation, though we implemented a general \texttt{powf()} using the 
+identity $\texttt{powf}(a, b) = \texttt{expf}(b \times \texttt{logf}(a))$.
+
+Analysis of error tolerance revealed that \texttt{llama2.c} is relatively 
+forgiving of mathematical errors. Small errors in activations or attention 
+weights propagate through many layers but don't necessarily destroy output 
+coherence. This allowed us to use approximate implementations (polynomial 
+approximations) rather than requiring bit-exact results. However, certain 
+operations require care: the softmax denominator (sum of exponentials) must be 
+accurate to prevent significant probability distribution distortions.
+
+\section{File Format and Loading}
+\texttt{Llama2.c} uses simple binary file formats for both the tokenizer 
+vocabulary and model weights. Understanding these formats was essential for 
+implementing the file I/O operations needed in xv6.
+
+The tokenizer file (\texttt{tokenizer.bin}) begins with a header containing 
+vocabulary size and maximum token length as 4-byte integers. This is followed 
+by vocabulary entries, each consisting of token length (4-byte integer), token 
+bytes (variable length, padded to 4-byte alignment), and token ID (4-byte 
+integer). The file is designed for sequential reading: the program reads the 
+header, allocates arrays based on the vocabulary size, then reads each token 
+entry.
+
+The model checkpoint file (e.g., \texttt{stories15M.bin}) has a more complex 
+structure optimized for efficient loading. It begins with a configuration 
+header containing architectural parameters, followed by all model weights 
+concatenated together in a specific order. The weights are stored as 32-bit 
+floating-point values in row-major order. The entire weight set is contiguous 
+in the file, allowing it to be loaded with a single \texttt{fread()} call into 
+a pre-allocated buffer.
+
+The loading implementation demonstrates the simplicity of the approach:
+
+\begin{lstlisting}[language=C]
+int load_model(const char* path, Transformer* transformer) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return 0;
+    
+    // Read config
+    fread(&transformer->config, sizeof(Config), 1, file);
+    
+    // Calculate weight size
+    size_t weight_size = calculate_weight_size(&transformer->config);
+    
+    // Allocate and load weights
+    float* weights = malloc(weight_size * sizeof(float));
+    fread(weights, sizeof(float), weight_size, file);
+    
+    // Set pointers to appropriate offsets
+    set_weight_pointers(transformer, weights);
+    
+    fclose(file);
+    return 1;
+}
+\end{lstlisting}
+
+For xv6, supporting this format required implementing \texttt{fseek()} and 
+\texttt{ftell()} functionality to navigate to different model files, and robust 
+\texttt{malloc()} for allocating the large weight buffer. The contiguous 
+storage also influenced our memory allocator design: we needed to ensure large 
+contiguous virtual address ranges were available.
+
+An interesting aspect of the format is that it includes both the model weights 
+and the configuration parameters needed to interpret them. This self-contained 
+design means a single file provides everything needed for inference, 
+simplifying deployment. For xv6, this meant we could implement a simple 
+\texttt{load\_model()} function that reads the file, validates the header, 
+allocates memory, and loads weights---all with minimal dependencies on external 
+configuration.
+
+\section{Real World}
+
+Production LLM inference systems differ substantially from \texttt{llama2.c}'s 
+minimalist implementation, optimized for deployment at scale rather than 
+pedagogical clarity.
+
+The most critical difference lies in \textbf{computational kernels}. While 
+\texttt{llama2.c} uses a straightforward nested-loop matrix multiplication with 
+OpenMP threading, production systems employ highly optimized linear algebra 
+libraries that exploit modern hardware capabilities. On CPUs, libraries like 
+Intel MKL and OpenBLAS use SIMD vector instructions (AVX-512, AVX2) to process 
+multiple data elements per instruction, cache-blocking techniques to maximize 
+data reuse in L1/L2 caches, and assembly-level tuning for specific processor 
+microarchitectures. On GPUs, which dominate production inference, frameworks 
+use cuBLAS (NVIDIA's optimized BLAS) and custom CUDA kernels that leverage 
+tensor cores---specialized hardware units that can execute 4x4 matrix 
+multiplications in a single instruction. These optimizations yield 10-100x 
+speedups over naive implementations. For example, the same \texttt{matmul} 
+operation that takes 100ms in \texttt{llama2.c} might complete in 1-2ms using 
+cuBLAS on an A100 GPU.
+
+Production systems handle \textbf{request batching and serving} fundamentally 
+differently than the single-sequence generation in \texttt{llama2.c}. 
+Commercial inference servers like NVIDIA Triton, vLLM, and TensorRT-LLM process 
+dozens or hundreds of requests simultaneously, transforming the memory-bound 
+single-request case into a compute-bound batched case that saturates GPU 
+utilization. Modern systems implement continuous batching (also called 
+iteration-level batching), where new requests join and completed requests leave 
+the batch between each token generation step, maximizing throughput without 
+sacrificing latency. Systems like vLLM introduced PagedAttention, which manages 
+the KV cache using virtual memory-style paging, allowing non-contiguous memory 
+allocation and significantly reducing memory waste from fragmentation. This 
+enables serving 2-3x more concurrent requests compared to naive implementations 
+that pre-allocate maximum-length KV cache slots.
+
+The third major difference is \textbf{quantization and reduced precision 
+arithmetic}. Production deployments rarely use 32-bit floating point for the 
+entire inference pipeline as \texttt{llama2.c} does. Most models are quantized 
+to 8-bit integers (INT8) or even 4-bit integers (INT4), reducing memory 
+footprint by 4-8x and enabling faster computation on specialized integer 
+hardware. Modern GPUs support INT8 Tensor Core operations that are 2-4x faster 
+than FP16 operations. Quantization requires careful calibration to maintain 
+model accuracy: weight-only quantization (quantizing just the model parameters 
+while keeping activations in higher precision) provides a good 
+accuracy-performance trade-off, while full quantization (quantizing both 
+weights and activations) requires quantization-aware training or post-training 
+calibration. Libraries like GPTQ and AWQ provide sophisticated quantization 
+algorithms that preserve model quality even at 4-bit precision. The result is 
+that production systems can serve larger models or more concurrent requests 
+within the same memory budget, directly improving deployment economics.
+
+These optimizations collectively achieve orders-of-magnitude improvements in 
+throughput, latency, and cost-efficiency compared to \texttt{llama2.c}. 
+However, they introduce substantial implementation complexity---thousands of 
+lines of CUDA code, sophisticated memory management, and intricate batching 
+logic. For our pedagogical purposes with xv6, the simple approach was 
+appropriate: it made the system comprehensible while demonstrating the 
+fundamental computational requirements of LLM inference.
